@@ -856,6 +856,28 @@ final class B2cUserSearchFilter extends TokenSearchFilterMethod
 - Case sensitivity follows the column collation. A `utf8mb4_*_ci` collation on MariaDB matches `müller` to `Müller`, and whether `ß` matches `ss` depends on the collation. SQLite folds ASCII only, and PostgreSQL's `LIKE` is always case-sensitive.
 - The value must be a UTF-8 string or an integer. Anything else fails as a `MalformedFilterFormatException`.
 
+**Matching an id exactly.** A search box also takes a pasted id. `exactIntegerColumns()` names the integer columns a token matches by `=` instead of `LIKE`, in the same OR group as the other columns of that token:
+
+```php
+protected function columns(): array
+{
+    return ['email', 'data.lastname'];
+}
+
+protected function exactIntegerColumns(): array
+{
+    return ['id']; // a column of the model, or of a relation: 'data.id'
+}
+```
+
+`12 müller` then finds the rows whose id is 12 or whose email or last name starts with `12`, and whose email or last name starts with `müller`.
+
+- Only a token of ASCII digits within PHP's integer range is compared, and it is bound as an integer. `12abc`, `-12`, `+12`, `1.0`, `1e3` and a digit string beyond `PHP_INT_MAX` add no comparison; the `LIKE` columns still apply to them. The filter decides this, never the database: MySQL and MariaDB compare a number column with the string `'12abc'` numerically, so it would match the id 12.
+- Leading zeros do not count: `007` is 7.
+- A column of a relation shares the subquery of that relation with its `LIKE` columns, on another connection too. A relation that only has exact columns is left out for a token that is no whole number.
+- A token that no column can match, a word in a filter that only has exact columns, matches no row.
+- Without `exactIntegerColumns()` the filter builds the SQL it built before.
+
 Register the type in `eloquent-filtering.custom_filters` and allow it on the model, like any custom filter. **Do not** list it in `laravel-ddd.filters.custom_types`. Let the request read a dedicated `search` parameter and add the filter with `Builder::custom()`, so a client cannot send it through `filters`. In a `FormRequest`, `AcceptsSearch` does this (see [List requests](#list-requests)). By hand:
 
 ```php
@@ -1017,7 +1039,7 @@ $page = ReadModelCursorPaginator::fromPage(
 - **A relation field** is a correlated subquery, `(SELECT MIN(column) FROM related WHERE <relation> …)`, selected as `laravel_ddd_sort_<name>` and ordered by that alias. The cursor reads its value from there, and its parameter is named after the field. Clients send the name, never the relation path.
   - The relation's own constraints (`->where('driver', 'email')` in the relation method) and the related model's global scopes apply. A row a soft-delete scope hides counts as missing.
   - A `HasOne` that matches more than one row does not duplicate list rows: the smallest value counts, in both directions.
-  - The list model's columns stay as they are; the alias overwrites none of them, even when the field is named like one. No join: filters with unqualified columns, a `whereHas()` on the same relation and eager loads work unchanged, and `FacetCounter` never sees the sort.
+  - The list model's columns stay as they are; the alias overwrites none of them, even when the field is named like one. No join of the related table into the list: filters with unqualified columns, a `whereHas()` on the same relation and eager loads work unchanged, and `FacetCounter` never sees the sort.
   - A relation on another connection of the same server works as in the [search](#relations-on-another-connection): every table of the subquery gets its database name, with the same precondition (MySQL or MariaDB). A one-of-many `HasOne` works only on the list's connection.
   - Anything but `relation.column` throws `Sort\Exceptions\RelationNotSortable` when the sort is built. `AcceptsSort` builds it on every request, sorted or not, so a wrong path fails on the first one. A relation the list model does not have, or one that is not a `BelongsTo` or `HasOne` (`HasMany`, `BelongsToMany`, `MorphTo`, …) throws it when the list is sorted by it.
 - **A unique field that may be NULL does not end the order.** NULL is not unique, so the key follows it.
@@ -1025,7 +1047,51 @@ $page = ReadModelCursorPaginator::fromPage(
 - `apply()` throws `Sort\Exceptions\SortNotApplicable` for an order with a field that may be NULL: Laravel's `cursorPaginate()` would compare with `>` and `<` and skip the NULL rows silently. `paginate()` serves every sort, including those `apply()` serves, and returns the same pages.
 - A field that is an alias of the select, such as a `withCount()` column, is compared by its expression in the cursor constraint, because a `WHERE` clause takes no alias. As in Laravel's cursor pagination, the bindings of that expression do not come along: a `withCount()` whose constraint binds a value cannot be sorted by.
 
-**What a relation sort costs.** The subquery runs for every row the list query reads, once in the select and again in the cursor constraint, and the database sorts the rows itself, as no index covers a value from another table. On large lists, give a `HasOne` an index on its foreign key and the column, plus the columns of its constraints (`profiles (user_id, personalnr)`, `identifiers (account_id, driver, active, value)`); a `BelongsTo` looks up a primary key. Keep filters selective. A nullable column of the list model also loses its index for the order on MySQL and MariaDB, because they cannot read `ORDER BY CASE … END, x` from an index; the `x IS NULL` in the cursor constraint can in addition keep them from using an index range.
+**What a relation sort costs.** A relation field is a subquery unless it is declared as joined, see [below](#a-relation-sort-over-a-large-list-the-join). The subquery runs for every row the list query reads, once in the select and again in the cursor constraint, and the database sorts the rows itself, as no index covers a value from another table. On large lists, give a `HasOne` an index on its foreign key and the column, plus the columns of its constraints (`profiles (user_id, personalnr)`, `identifiers (account_id, driver, active, value)`); a `BelongsTo` looks up a primary key. Keep filters selective. A nullable column of the list model also loses its index for the order on MySQL and MariaDB, because they cannot read `ORDER BY CASE … END, x` from an index; the `x IS NULL` in the cursor constraint can in addition keep them from using an index range.
+
+#### A relation sort over a large list: the join
+
+On a list of a million rows the subquery takes seconds, on every page. A relation field declared as joined pages the list through a join instead, when the list is sorted by it first:
+
+```php
+$sort = Sort::fromArray(
+    $request->input('sort') ?? [],
+    allowed: ['created_at', 'b2c_user_email', 'login_email'],
+    key: 'id',
+    relations: ['b2c_user_email' => 'serviceUser.email', 'login_email' => 'loginIdentifier.value'],
+    joined: ['b2c_user_email', 'login_email'],
+);
+
+$page = $sort->paginate($query, $perPage);                   // through the join
+$page = $sort->withoutJoin()->paginate($query, $perPage);    // through the subquery, for a query that narrows the list
+```
+
+- **How.** The database reads the related table in the order of its index on the column, looks up the list rows of each value and stops when the page is full. The related rows are a derived table whose columns are named after the package (`laravel_ddd_sort_join_*`), so an unqualified column in a filter or a scope of the list stays unambiguous, and the list selects its own columns plus `laravel_ddd_sort_<name>`. On MySQL and MariaDB the derived table comes first and the list is joined with `STRAIGHT_JOIN`; left alone, their optimizer starts at the list and sorts the whole join.
+- **Several queries per page.** The index serves an order by the value alone; ordering by the value and then the key of the list sorts the whole join again. So `paginate()` reads the page in steps: the rows that tie with the cursor row, the value of the last row of the page (ordered by the value alone), the rows before that value, and the rows of that value in the order of the key. Rows without a value come from a `LEFT JOIN` of their own, in key order, after the values ascending and before them descending. That is up to five small queries instead of one large one. Eager loads run once, for the whole page, and `paginate()` leaves the query it was given untouched.
+- **Same pages, same cursors.** The order is the one of the subquery: the smallest value of the related rows, NULL as the greatest value, then the other fields and the key. A cursor of one form works with the other, so the form may change from one request to the next, and cursors issued before the field was joined stay valid.
+- **`BelongsTo` and `HasOne`**, on the list's connection or on another one of the same server. A `HasOne` that matches several rows joins the one with the smallest value. Related rows a global scope hides and related rows whose column is NULL count as missing. A one-of-many `HasOne` and a joined field that is not the first of the order use the subquery.
+- **It needs an index on the related column**, led by the columns the relation method constrains with `=`: `users (email)`, `identifiers (driver, active, value)`. With an index on the value alone, the database skips the rows of other drivers one by one. The list needs an index on its foreign key (`accounts (user_id)`); a `HasOne` an index on its foreign key and the column (`identifiers (account_id, value)`).
+- **Use it for the wide list, not for the narrow one.** The index is read until enough list rows pass the filters of the list. That is fast when most rows pass, and the slower the fewer do: with a filter that leaves three rows, the whole index is read, twice. Measured on MariaDB 11.4 with 1.1 million list rows, 50 per page:
+
+  | list | subquery | join |
+  | --- | --- | --- |
+  | all rows, `BelongsTo` to 1 million rows | 2.3–3.6 s | 2–10 ms |
+  | all rows, constrained `HasOne` over 1.6 million rows | 3.2–5.3 s | 4–10 ms, first page ascending 200 ms |
+  | a scope of 9,700 rows (two `whereIn` subqueries) | 190–310 ms | 5–90 ms, single pages 250–340 ms |
+  | three rows (`whereIn` on the key) | 1–5 ms | 0.3 s (`BelongsTo`), 6 s (`HasOne`) |
+
+  So decide per query: declare the field as joined only for a request that does not narrow the list (below), or call `withoutJoin()` in the read query when a search or a selective filter applies. The package does not choose by itself; it would have to count the list first.
+- A value that many list rows share (a status name) makes each page sort that whole group by the key. The join pays off for columns with few ties, such as an email.
+- The first page descending, and the last ascending, look for list rows without a value in key order. In a list where every row has one, that reads the whole list once (one to two seconds per million rows).
+
+In a request, `joinedRelationSortableFields()` of `AcceptsSort` names them:
+
+```php
+protected function joinedRelationSortableFields(): array
+{
+    return $this->filled('search') ? [] : ['b2c_user_email', 'login_email'];
+}
+```
 
 **Indexes.** An index on the sort column serves the sort in both directions: the index carries the key ascending, and read backwards, descending, which is why the key follows the direction of the last field. A sort by several columns needs an index on them in that order. Declare a column with a unique index as unique: MariaDB does not serve `ORDER BY email, id` from a unique index on `email` and sorts the whole table instead, on every page.
 
@@ -1105,6 +1171,12 @@ final class ListUsersRequest extends FormRequest
         return [];
     }
 
+    // Optional: the relation fields that page a large list through a join, see "Sorting".
+    protected function joinedRelationSortableFields(): array
+    {
+        return [];
+    }
+
     protected function searchFilterType(): string
     {
         return UserSearchFilter::type();
@@ -1140,7 +1212,7 @@ GET /users?filters[0][type]=$in&filters[0][target]=status_id&filters[0][value][0
 - **JSON wins.** Within the query string `filters` has one form, but Laravel merges a JSON body and the query string into one input. If both carry `filters`, a JSON string wins over an array, whichever of the two carries it.
 - Invalid JSON, JSON that is not a list, a malformed filter, an unknown operator and a value the operator rejects are a 422 on `filters`.
 
-**Sort.** `sort[]=-created_at&sort[]=email`: the first field sorts first, and a leading `-` sorts descending. Only the `sortableFields()` are allowed, and the OpenAPI spec lists them. List the ones with a unique index in `uniqueSortableFields()` too (none by default), so the sort ends at them and the database can use that index. A column that holds NULL belongs in `nullableSortableFields()`, and a field that is a column of a relation in `relationSortableFields()` as `name => 'relation.column'`, its name in `sortableFields()` as well. With either, the read query pages with `$sort->paginate()`. Without `sort`, `sort()` is the key ascending. See [Sorting](#sorting).
+**Sort.** `sort[]=-created_at&sort[]=email`: the first field sorts first, and a leading `-` sorts descending. Only the `sortableFields()` are allowed, and the OpenAPI spec lists them. List the ones with a unique index in `uniqueSortableFields()` too (none by default), so the sort ends at them and the database can use that index. A column that holds NULL belongs in `nullableSortableFields()`, and a field that is a column of a relation in `relationSortableFields()` as `name => 'relation.column'`, its name in `sortableFields()` as well. With either, the read query pages with `$sort->paginate()`. `joinedRelationSortableFields()` names the relation fields that page a large list through a [join](#a-relation-sort-over-a-large-list-the-join). Without `sort`, `sort()` is the key ascending. See [Sorting](#sorting).
 
 **Search.**
 

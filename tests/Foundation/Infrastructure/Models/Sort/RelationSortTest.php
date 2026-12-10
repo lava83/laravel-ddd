@@ -34,10 +34,17 @@ const SORT_TEST_RELATION_FIELDS = [
 
 /**
  * @param  list<string>  $fields
+ * @param  bool  $joined  declare every relation field as joined
  */
-function relationSort(array $fields): Sort
+function relationSort(array $fields, bool $joined = false): Sort
 {
-    return Sort::fromArray($fields, ['number', ...array_keys(SORT_TEST_RELATION_FIELDS)], 'id', relations: SORT_TEST_RELATION_FIELDS);
+    return Sort::fromArray(
+        $fields,
+        ['number', ...array_keys(SORT_TEST_RELATION_FIELDS)],
+        'id',
+        relations: SORT_TEST_RELATION_FIELDS,
+        joined: $joined ? array_keys(SORT_TEST_RELATION_FIELDS) : [],
+    );
 }
 
 /**
@@ -199,10 +206,27 @@ afterEach(function (): void {
     DB::statement('detach database sort_customers');
 });
 
+/**
+ * The SQL of every query `$run` sends.
+ *
+ * @return list<string>
+ */
+function relationSortQueries(Closure $run): array
+{
+    DB::flushQueryLog();
+    DB::enableQueryLog();
+
+    $run();
+
+    DB::disableQueryLog();
+
+    return array_column(DB::getQueryLog(), 'query');
+}
+
 describe('Sort by a relation field', function (): void {
-    it('pages every row once in both directions, NULL last ascending', function (array $fields, array $order): void {
-        foreach ([1, 2, 4, 6] as $perPage) {
-            [$forward, $backward] = relationSortWalk(relationSort($fields), $perPage);
+    it('pages every row once in both directions, NULL last ascending', function (array $fields, array $order, bool $joined): void {
+        foreach ([1, 2, 3, 4, 6] as $perPage) {
+            [$forward, $backward] = relationSortWalk(relationSort($fields, $joined), $perPage);
 
             expect($forward)->toBe($order)
                 ->and($backward)->toBe($order);
@@ -215,10 +239,16 @@ describe('Sort by a relation field', function (): void {
         'a BelongsTo on the connection' => [['manager_name'], [1, 5, 2, 6, 3, 4]],
         'a BelongsTo on the connection, descending' => [['-manager_name'], [4, 3, 6, 2, 5, 1]],
         'a constrained HasOne on the connection' => [['active_email'], [2, 5, 1, 3, 4, 6]],
+        'a constrained HasOne on the connection, descending' => [['-active_email'], [6, 4, 3, 1, 5, 2]],
         'a one-of-many HasOne on the connection' => [['latest_identifier'], [6, 2, 3, 5, 1, 4]],
         'a BelongsTo to the list itself' => [['parent_number'], [2, 3, 4, 6, 1, 5]],
+        'a BelongsTo to the list itself, descending' => [['-parent_number'], [5, 1, 6, 4, 3, 2]],
         'a relation field, then a column' => [['-manager_name', 'number'], [3, 4, 2, 6, 1, 5]],
         'two relation fields' => [['customer_email', '-manager_name'], [3, 6, 1, 4, 2, 5]],
+        'a column, then a relation field' => [['-number', 'manager_name'], [6, 5, 4, 3, 2, 1]],
+    ])->with([
+        'as a subquery' => [false],
+        'through a join' => [true],
     ]);
 
     it('reads a related table of another connection from its database', function (): void {
@@ -357,4 +387,285 @@ describe('Sort by a relation field', function (): void {
 
         $sort->paginate(SortTestAccountModel::query(), 2);
     })->throws(RelationNotSortable::class, 'Sort field "x": "unknown" is not a relation of '.SortTestAccountModel::class.'.');
+});
+
+describe('Sort by a relation field through a join', function (): void {
+    /*
+     * More accounts on the related rows the first six have, so ties span
+     * pages, and more without a related row:
+     *
+     * id number customer user  profile  manager  identifiers                parent
+     * 7  A-7    anna           P-100    Ben      email x@1                  A-1
+     * 8  A-8    anna           -        Ben      email a@2                  A-1
+     * 9  A-9    carl           P-300    Mia      email a@2, email a@2       A-1
+     * 10 A-10   -              -        -        -                          -
+     * 11 A-11   anna           P-100    Ben      email x@1                  A-2
+     */
+    beforeEach(function (): void {
+        DB::table('sort_test_accounts')->insert([
+            ['id' => 7, 'number' => 'A-7', 'customer_user_id' => 2, 'manager_id' => 2, 'parent_id' => 1, 'status_id' => 2],
+            ['id' => 8, 'number' => 'A-8', 'customer_user_id' => 2, 'manager_id' => 2, 'parent_id' => 1, 'status_id' => 1],
+            ['id' => 9, 'number' => 'A-9', 'customer_user_id' => 1, 'manager_id' => 1, 'parent_id' => 1, 'status_id' => 2],
+            ['id' => 10, 'number' => 'A-10', 'customer_user_id' => null, 'manager_id' => null, 'parent_id' => null, 'status_id' => 1],
+            ['id' => 11, 'number' => 'A-11', 'customer_user_id' => 2, 'manager_id' => 2, 'parent_id' => 2, 'status_id' => 1],
+        ]);
+        DB::table('sort_test_identifiers')->insert([
+            ['account_id' => 7, 'driver' => 'email', 'value' => 'x@1', 'active' => true],
+            ['account_id' => 8, 'driver' => 'email', 'value' => 'a@2', 'active' => true],
+            ['account_id' => 9, 'driver' => 'email', 'value' => 'a@2', 'active' => true],
+            ['account_id' => 9, 'driver' => 'email', 'value' => 'a@2', 'active' => true],
+            ['account_id' => 11, 'driver' => 'email', 'value' => 'x@1', 'active' => true],
+        ]);
+        DB::table('sort_customers.profiles')->insert([
+            ['account_id' => 7, 'personnel_number' => 'P-100', 'deleted_at' => null],
+            ['account_id' => 9, 'personnel_number' => 'P-300', 'deleted_at' => null],
+            ['account_id' => 11, 'personnel_number' => 'P-100', 'deleted_at' => null],
+        ]);
+    });
+
+    it('pages the same rows as the subquery, with ties and rows without a value across the page borders', function (array $fields): void {
+        foreach ([1, 2, 3, 4, 5, 11] as $perPage) {
+            [$subquery] = relationSortWalk(relationSort($fields), $perPage);
+            [$forward, $backward] = relationSortWalk(relationSort($fields, joined: true), $perPage);
+
+            expect($subquery)->toHaveCount(11)
+                ->and($forward)->toBe($subquery)
+                ->and($backward)->toBe($subquery);
+        }
+    })->with([
+        'a BelongsTo on another connection' => [['customer_email']],
+        'a BelongsTo on another connection, descending' => [['-customer_email']],
+        'a HasOne on another connection' => [['personnel_number']],
+        'a HasOne on another connection, descending' => [['-personnel_number']],
+        'a BelongsTo on the connection' => [['manager_name']],
+        'a BelongsTo on the connection, descending' => [['-manager_name']],
+        'a constrained HasOne on the connection' => [['active_email']],
+        'a constrained HasOne on the connection, descending' => [['-active_email']],
+        'a BelongsTo to the list itself' => [['parent_number']],
+        'a BelongsTo to the list itself, descending' => [['-parent_number']],
+        'a relation field, then a column the other way' => [['manager_name', '-number']],
+        'two relation fields' => [['-customer_email', 'active_email']],
+    ]);
+
+    it('orders the rows that tie in the value by the key, across pages', function (): void {
+        // anna: 3, 6, 7, 8, 11; carl: 1, 9; without a visible customer user: 2, 4, 5, 10.
+        expect(relationSortWalk(relationSort(['customer_email'], joined: true), 2)[0])->toBe([3, 6, 7, 8, 11, 1, 9, 2, 4, 5, 10])
+            ->and(relationSortWalk(relationSort(['-customer_email'], joined: true), 2)[0])->toBe([10, 5, 4, 2, 9, 1, 11, 8, 7, 6, 3]);
+    });
+
+    it('joins a list row once to the smallest of several related rows, also when two hold that value', function (): void {
+        $models = relationSort(['active_email'], joined: true)->paginate(SortTestAccountModel::query(), 20)->items();
+
+        // Account 2 has a@2 and b@2, account 9 has a@2 twice.
+        expect(array_map(fn (SortTestAccountModel $model): array => [$model->id, $model->laravel_ddd_sort_active_email], $models))->toBe([
+            [2, 'a@2'], [8, 'a@2'], [9, 'a@2'], [5, 'd@5'], [1, 'x@1'], [7, 'x@1'], [11, 'x@1'],
+            [3, null], [4, null], [6, null], [10, null],
+        ]);
+    });
+
+    it('sorts a related row without a value as a missing one', function (): void {
+        Schema::drop('sort_test_managers');
+        Schema::create('sort_test_managers', function (Blueprint $table): void {
+            $table->id();
+            $table->string('name')->nullable();
+            $table->unsignedInteger('status_id');
+            $table->softDeletes();
+        });
+        DB::table('sort_test_managers')->insert([
+            ['id' => 1, 'name' => null, 'status_id' => 2, 'deleted_at' => null],
+            ['id' => 2, 'name' => 'Ben', 'status_id' => 1, 'deleted_at' => null],
+        ]);
+
+        foreach ([false, true] as $joined) {
+            expect(relationSortWalk(relationSort(['manager_name'], $joined), 3)[0])->toBe([1, 5, 7, 8, 11, 2, 3, 4, 6, 9, 10]);
+        }
+    });
+
+    it('moves from the values into the rows without one and back', function (): void {
+        $sort = relationSort(['manager_name'], joined: true);
+        // Ben: 1, 5, 7, 8, 11; Mia: 2, 6, 9; without a visible manager: 3, 4, 10.
+        $second = relationSortPage($sort, 7, relationSortPage($sort, 7)->nextCursor()?->encode());
+        $first = relationSortPage($sort, 7, $second->previousCursor()?->encode());
+        $ids = fn (ReadModelCursorPaginator $page): array => array_map(fn (stdClass $item): int => $item->id, $page->items());
+
+        expect($ids($second))->toBe([9, 3, 4, 10])
+            ->and($second->previousCursor()?->parameter('manager_name'))->toBe('Mia')
+            ->and($ids($first))->toBe([1, 5, 7, 8, 11, 2, 6])
+            ->and($ids(relationSortPage($sort, 2, (new Cursor(['manager_name' => null, 'id' => 4], false))->encode())))->toBe([9, 3]);
+    });
+
+    it('takes the cursor of the subquery, and the subquery the cursor of the join', function (): void {
+        $joined = relationSort(['-customer_email'], joined: true);
+        $subquery = $joined->withoutJoin();
+        $ids = fn (ReadModelCursorPaginator $page): array => array_map(fn (stdClass $item): int => $item->id, $page->items());
+
+        $cursorOfJoin = relationSortPage($joined, 5)->nextCursor();
+        $cursorOfSubquery = relationSortPage($subquery, 5)->nextCursor();
+
+        expect($cursorOfJoin?->toArray())->toBe($cursorOfSubquery?->toArray())
+            ->and($ids(relationSortPage($subquery, 5, $cursorOfJoin?->encode())))->toBe([1, 11, 8, 7, 6])
+            ->and($ids(relationSortPage($joined, 5, $cursorOfSubquery?->encode())))->toBe([1, 11, 8, 7, 6]);
+    });
+
+    it('reads the related table first, orders by its column alone and keeps the list columns unambiguous', function (): void {
+        $queries = relationSortQueries(fn () => relationSortPage(relationSort(['manager_name'], joined: true), 2));
+        $values = '(select "sort_test_managers"."id" as "laravel_ddd_sort_join_key", "sort_test_managers"."name" as "laravel_ddd_sort_join_value" from "sort_test_managers"'
+            .' where "sort_test_managers"."deleted_at" is null and "sort_test_managers"."name" is not null) as "laravel_ddd_sort_join"';
+        $join = 'from '.$values.' inner join "sort_test_accounts" on "laravel_ddd_sort_join"."laravel_ddd_sort_join_key" = "sort_test_accounts"."manager_id"';
+
+        expect($queries)->toBe([
+            // The boundary: the value of the third row, by the index of the related table alone.
+            'select "laravel_ddd_sort_join"."laravel_ddd_sort_join_value" '.$join
+                .' order by "laravel_ddd_sort_join"."laravel_ddd_sort_join_value" asc limit 1 offset 2',
+            // The rows before the boundary value: none, as the first three rows share it.
+            'select "sort_test_accounts".*, "laravel_ddd_sort_join"."laravel_ddd_sort_join_value" as "laravel_ddd_sort_manager_name" '.$join
+                .' where "laravel_ddd_sort_join"."laravel_ddd_sort_join_value" < ?'
+                .' order by "laravel_ddd_sort_join"."laravel_ddd_sort_join_value" asc, "id" asc limit 3',
+            // The rows of the boundary value, by the key.
+            'select "sort_test_accounts".*, "laravel_ddd_sort_join"."laravel_ddd_sort_join_value" as "laravel_ddd_sort_manager_name" '.$join
+                .' where "laravel_ddd_sort_join"."laravel_ddd_sort_join_value" = ? order by "id" asc limit 3',
+        ]);
+    });
+
+    it('reads the rows without a value through a left join, in the order of the key', function (): void {
+        $queries = relationSortQueries(fn () => relationSortPage(relationSort(['-manager_name'], joined: true), 2));
+
+        expect($queries)->toBe([
+            'select "sort_test_accounts".*, "laravel_ddd_sort_join"."laravel_ddd_sort_join_value" as "laravel_ddd_sort_manager_name" from "sort_test_accounts"'
+                .' left join (select "sort_test_managers"."id" as "laravel_ddd_sort_join_key", "sort_test_managers"."name" as "laravel_ddd_sort_join_value" from "sort_test_managers"'
+                .' where "sort_test_managers"."deleted_at" is null and "sort_test_managers"."name" is not null) as "laravel_ddd_sort_join"'
+                .' on "laravel_ddd_sort_join"."laravel_ddd_sort_join_key" = "sort_test_accounts"."manager_id"'
+                .' where "laravel_ddd_sort_join"."laravel_ddd_sort_join_key" is null order by "id" desc limit 3',
+        ]);
+    });
+
+    it('joins with STRAIGHT_JOIN on MySQL and MariaDB, so the related table is read first', function (string $driver): void {
+        config()->set('database.connections.sort_straight', ['driver' => $driver, 'database' => 'sort', 'host' => '127.0.0.1', 'username' => 'sort', 'password' => '', 'prefix' => '']);
+
+        $queries = DB::connection('sort_straight')->pretend(
+            fn () => relationSort(['manager_name'], joined: true)->paginate(SortTestAccountModel::on('sort_straight'), 2),
+        );
+
+        expect($queries[0]['query'])->toBe(
+            'select `laravel_ddd_sort_join`.`laravel_ddd_sort_join_value` from (select `sort_test_managers`.`id` as `laravel_ddd_sort_join_key`, `sort_test_managers`.`name` as `laravel_ddd_sort_join_value`'
+            .' from `sort_test_managers` where `sort_test_managers`.`deleted_at` is null and `sort_test_managers`.`name` is not null) as `laravel_ddd_sort_join`'
+            .' straight_join `sort_test_accounts` on `laravel_ddd_sort_join`.`laravel_ddd_sort_join_key` = `sort_test_accounts`.`manager_id`'
+            .' order by `laravel_ddd_sort_join`.`laravel_ddd_sort_join_value` asc limit 1 offset 2',
+        );
+    })->with(['mysql', 'mariadb']);
+
+    it('reads a related table of another connection from its database, in every query', function (array $fields): void {
+        $sort = relationSort($fields, joined: true);
+        $queries = relationSortQueries(function () use ($sort): void {
+            relationSortWalk($sort, 3);
+            relationSortPage($sort->withoutJoin(), 20);
+        });
+
+        // Four pages forward and three back, each of them several queries.
+        expect(count($queries))->toBeGreaterThan(14);
+
+        foreach ($queries as $sql) {
+            expect($sql)->toContain('from "sort_customers".')
+                ->not->toContain('from "users"')
+                ->not->toContain('from "profiles"');
+        }
+    })->with([
+        'a BelongsTo' => [['customer_email']],
+        'a HasOne' => [['personnel_number']],
+        'a HasOne, descending' => [['-personnel_number']],
+    ]);
+
+    it('keeps the columns of the list model and selects the value under its alias', function (): void {
+        $models = relationSort(['status_id'], joined: true)->paginate(SortTestAccountModel::query(), 4)->items();
+
+        // Each manager has an id and a status_id of its own.
+        expect(array_map(fn (SortTestAccountModel $model): array => [$model->id, $model->status_id, $model->laravel_ddd_sort_status_id], $models))
+            ->toBe([[1, 1, 1], [5, 1, 1], [7, 2, 1], [8, 1, 1]])
+            ->and(array_keys($models[0]->getAttributes()))->toBe(['id', 'number', 'customer_user_id', 'manager_id', 'parent_id', 'status_id', 'laravel_ddd_sort_status_id']);
+    });
+
+    it('applies a filter with an unqualified column the related table has too to the list', function (): void {
+        $scope = fn (EloquentBuilder $query) => $query->where('status_id', 1)->where('id', '>', 1)->whereHas('manager', fn (EloquentBuilder $manager) => $manager->where('status_id', 1));
+        $ids = fn (Sort $sort): array => array_map(
+            fn (SortTestAccountModel $model): int => $model->id,
+            $sort->paginate(SortTestAccountModel::query()->tap($scope), 20)->items(),
+        );
+
+        // Ben has status 1 and manages 1, 5, 7, 8 and 11; account 1 fails the id, account 7 the status.
+        expect($ids(relationSort(['-manager_name'], joined: true)))->toBe([11, 8, 5])
+            ->and($ids(relationSort(['-manager_name'])))->toBe([11, 8, 5]);
+    });
+
+    it('applies the global scopes of the list model in every query', function (): void {
+        SortTestAccountModel::addGlobalScope('open', fn (EloquentBuilder $query) => $query->where('status_id', 1));
+
+        try {
+            [$forward, $backward] = relationSortWalk(relationSort(['manager_name'], joined: true), 2);
+        } finally {
+            SortTestAccountModel::clearBootedModels();
+        }
+
+        expect($forward)->toBe([1, 5, 8, 11, 6, 3, 10])
+            ->and($backward)->toBe($forward);
+    });
+
+    it('loads the relations of the page once, and leaves the query as it was', function (): void {
+        $query = SortTestAccountModel::query()->with('manager')->orderBy('number');
+        $sql = $query->toSql();
+        $models = [];
+
+        $queries = relationSortQueries(function () use ($query, &$models): void {
+            $models = relationSort(['customer_email'], joined: true)->paginate($query, 8)->items();
+        });
+
+        // Six accounts with a customer user, two without: the values and the rows without one.
+        expect(array_map(fn (SortTestAccountModel $model): array => [$model->id, $model->manager?->name], $models))
+            ->toBe([[3, null], [6, 'Mia'], [7, 'Ben'], [8, 'Ben'], [11, 'Ben'], [1, 'Ben'], [9, 'Mia'], [2, 'Mia']])
+            ->and(array_filter($queries, fn (string $sql): bool => str_starts_with($sql, 'select * from "sort_test_managers"')))->toHaveCount(1)
+            ->and($query->toSql())->toBe($sql);
+    });
+
+    it('fills the page from the next values when rows vanish between the queries', function (): void {
+        $deleted = false;
+
+        // After the boundary is found, the rows before it and one row at it are gone.
+        DB::listen(function ($query) use (&$deleted): void {
+            if (! $deleted && str_contains($query->sql, 'limit 1 offset')) {
+                $deleted = true;
+                DB::table('sort_test_accounts')->whereIn('id', [3, 6, 7, 8, 1])->delete();
+            }
+        });
+
+        // anna: 3, 6, 7, 8, 11; carl: 1, 9. The boundary of six rows is carl.
+        $page = relationSortPage(relationSort(['customer_email'], joined: true), 5);
+
+        expect(array_map(fn (stdClass $item): int => $item->id, $page->items()))->toBe([11, 9, 2, 4, 5]);
+    });
+
+    it('sorts by the subquery where the join cannot serve', function (array $fields, array $order): void {
+        $queries = relationSortQueries(function () use ($fields, $order): void {
+            expect(relationSortWalk(relationSort($fields, joined: true), 11)[0])->toBe($order);
+        });
+
+        // One query forward, one back from the only page.
+        expect($queries)->toHaveCount(1)
+            ->and($queries[0])->not->toContain('laravel_ddd_sort_join');
+    })->with([
+        'a one-of-many HasOne' => [['latest_identifier'], [6, 8, 9, 2, 3, 5, 1, 7, 11, 4, 10]],
+        'a joined field that is not the first of the order' => [['-number', 'manager_name'], [9, 8, 7, 6, 5, 4, 3, 2, 11, 10, 1]],
+    ]);
+
+    it('sorts by the subquery after withoutJoin()', function (): void {
+        $queries = relationSortQueries(fn () => relationSortPage(relationSort(['manager_name'], joined: true)->withoutJoin(), 3));
+
+        expect($queries)->toHaveCount(1)
+            ->and($queries[0])->toContain('(select min("sort_test_managers"."name") from "sort_test_managers"')
+            ->and($queries[0])->not->toContain('laravel_ddd_sort_join');
+    });
+
+    it('rejects a joined relation that is not to-one', function (): void {
+        $sort = Sort::fromArray(['x'], ['x'], 'id', relations: ['x' => 'identifiers.id'], joined: ['x']);
+
+        $sort->paginate(SortTestAccountModel::query(), 2);
+    })->throws(RelationNotSortable::class, 'relation "identifiers" of '.SortTestAccountModel::class.' is a '.HasMany::class);
 });

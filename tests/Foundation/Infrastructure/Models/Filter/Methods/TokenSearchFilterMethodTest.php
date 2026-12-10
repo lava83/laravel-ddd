@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Illuminate\Database\Eloquent\Builder as EloquentBuilder;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\Relations\MorphMany;
@@ -13,6 +14,7 @@ use IndexZer0\EloquentFiltering\Filter\Exceptions\MalformedFilterFormatException
 use Lava83\LaravelDdd\Infrastructure\Models\Filter\Builder;
 use Lava83\LaravelDdd\Infrastructure\Models\Filter\Methods\Exceptions\RelationNotSearchable;
 use Lava83\LaravelDdd\Tests\Fixtures\Infrastructure\Filters\AccountSearchFilter;
+use Lava83\LaravelDdd\Tests\Fixtures\Infrastructure\Filters\ExactSearchFilter;
 use Lava83\LaravelDdd\Tests\Fixtures\Infrastructure\Filters\PersonContainsSearchFilter;
 use Lava83\LaravelDdd\Tests\Fixtures\Infrastructure\Filters\PersonSearchFilter;
 use Lava83\LaravelDdd\Tests\Fixtures\Infrastructure\Filters\PersonTwoTokenSearchFilter;
@@ -51,13 +53,43 @@ function searchAccounts(string $phrase, string ...$columns): array
 }
 
 /**
- * email   firstname  lastname
- * anna    Anna       Müller
- * bert    Bert       Straße
- * carl    Carl       Mueller
- * dora    Dora       50%_off
- * erik    Erik       Müller
- * info    Gus        Wow!
+ * A search over the email and the last name of the people, by default with
+ * the id as exact integer column.
+ *
+ * @param  list<string>  $exact
+ * @param  list<string>  $columns
+ * @return EloquentBuilder<SearchTestPersonModel>
+ */
+function exactSearch(string|int $phrase, array $exact = ['id'], array $columns = ['email', 'data.lastname']): EloquentBuilder
+{
+    return (new ExactSearchFilter($phrase, $columns, $exact))->apply(SearchTestPersonModel::query());
+}
+
+/**
+ * The local part of the email of every person that search finds, in id order.
+ *
+ * @param  list<string>  $exact
+ * @param  list<string>  $columns
+ * @return list<string>
+ */
+function exactSearchPeople(string|int $phrase, array $exact = ['id'], array $columns = ['email', 'data.lastname']): array
+{
+    return exactSearch($phrase, $exact, $columns)
+        ->orderBy('id')
+        ->pluck('email')
+        ->map(fn (string $email): string => Str::before($email, '@'))
+        ->values()
+        ->all();
+}
+
+/**
+ * id  email   firstname  lastname
+ * 1   anna    Anna       Müller
+ * 2   bert    Bert       Straße
+ * 3   carl    Carl       Mueller
+ * 4   dora    Dora       50%_off
+ * 5   erik    Erik       Müller
+ * 6   info    Gus        Wow!
  */
 beforeEach(function (): void {
     config()->set('eloquent-filtering.custom_filters', [
@@ -210,6 +242,123 @@ describe('TokenSearchFilterMethod value', function (): void {
     it('rejects a phrase that is not valid UTF-8', function (): void {
         searchPeople('$personSearch', "\xFF");
     })->throws(MalformedFilterFormatException::class);
+});
+
+describe('TokenSearchFilterMethod exact integer columns', function (): void {
+    it('matches a digit token by the exact column and still by the LIKE columns', function (): void {
+        // Erik has the id 5, Dora the last name "50%_off".
+        expect(exactSearchPeople('5'))->toBe(['dora', 'erik'])
+            ->and(exactSearchPeople(5))->toBe(['dora', 'erik'])
+            ->and(exactSearchPeople('3'))->toBe(['carl']);
+    });
+
+    it('does not match an id that only starts with the token', function (): void {
+        SearchTestPersonModel::query()->create(['id' => 12, 'email' => 'twelve@example.com']);
+        SearchTestPersonModel::query()->create(['id' => 123, 'email' => 'onetwothree@example.com']);
+
+        expect(exactSearchPeople('12'))->toBe(['twelve'])
+            ->and(exactSearchPeople('1'))->toBe(['anna'])
+            ->and(exactSearchPeople('123'))->toBe(['onetwothree']);
+    });
+
+    it('binds the token as an integer, after the patterns of its group', function (): void {
+        $query = exactSearch('5');
+
+        expect($query->toSql())->toBe(
+            'select * from "search_test_people" where ("search_test_people"."email" like ? escape \'!\' or "search_test_people"."id" = ?'
+            .' or exists (select * from "search_test_person_data" where "search_test_people"."id" = "search_test_person_data"."person_id"'
+            .' and ("search_test_person_data"."lastname" like ? escape \'!\')))',
+        )->and($query->getBindings())->toBe(['5%', 5, '5%']);
+    });
+
+    it('drops leading zeros', function (): void {
+        expect(exactSearchPeople('005'))->toBe(['erik'])
+            ->and(exactSearch('005')->getBindings())->toBe(['005%', 5, '005%'])
+            ->and(exactSearch('000')->getBindings())->toBe(['000%', 0, '000%']);
+    });
+
+    it('adds no comparison for a token that is not a whole number within the integer range', function (string $token): void {
+        // The id 12 exists, and MySQL would read each of the first tokens as 12 or 1 in a numeric comparison.
+        SearchTestPersonModel::query()->create(['id' => 12, 'email' => 'twelve@example.com']);
+        $query = exactSearch($token);
+
+        expect($query->toSql())->not->toContain('"id" = ?')
+            ->and($query->getBindings())->toBe([$token.'%', $token.'%'])
+            ->and(exactSearchPeople($token))->toBe([]);
+    })->with([
+        'letters after the digits' => ['12abc'],
+        'a minus sign' => ['-12'],
+        'a plus sign' => ['+12'],
+        'a decimal point' => ['1.0'],
+        'an exponent' => ['1e3'],
+        'hexadecimal' => ['0x1A'],
+        'digits of another script' => ['١٢'],
+        'one beyond PHP_INT_MAX' => ['9223372036854775808'],
+        'far beyond PHP_INT_MAX' => ['99999999999999999999999999'],
+    ]);
+
+    it('still matches such a token by the LIKE columns', function (): void {
+        SearchTestPersonModel::query()->create(['email' => '12abc@example.com']);
+
+        expect(exactSearchPeople('12abc'))->toBe(['12abc']);
+    });
+
+    it('compares the greatest integer', function (): void {
+        expect(exactSearch((string) PHP_INT_MAX)->getBindings())->toBe([PHP_INT_MAX.'%', PHP_INT_MAX, PHP_INT_MAX.'%']);
+    });
+
+    it('takes a negative integer phrase as a token that is no whole number', function (): void {
+        expect(exactSearch(-5)->getBindings())->toBe(['-5%', '-5%']);
+    });
+
+    it('requires every token to match, each by the exact or the LIKE columns', function (): void {
+        // "5" matches Erik by his id and Dora by her last name, "erik" only Erik.
+        expect(exactSearchPeople('5 erik'))->toBe(['erik'])
+            ->and(exactSearchPeople('erik 5'))->toBe(['erik'])
+            ->and(exactSearchPeople('5 dora'))->toBe(['dora'])
+            ->and(exactSearchPeople('5 anna'))->toBe([])
+            ->and(exactSearchPeople('5 1'))->toBe([]);
+    });
+
+    it('keeps the de-duplication and the token limit', function (): void {
+        // The fixture reads three tokens: the id 6 is beyond them, and "5 5" is one token.
+        expect(exactSearch('5 5')->getBindings())->toBe(['5%', 5, '5%'])
+            ->and(exactSearchPeople('erik 5 müller 6'))->toBe(['erik']);
+    });
+
+    it('matches an exact column of a relation in the subquery of that relation', function (): void {
+        $query = exactSearch('5', ['data.person_id']);
+
+        expect(exactSearchPeople('5', ['data.person_id']))->toBe(['dora', 'erik'])
+            ->and($query->toSql())->toContain(
+                'and ("search_test_person_data"."lastname" like ? escape \'!\' or "search_test_person_data"."person_id" = ?))',
+            )
+            ->and(substr_count($query->toSql(), 'exists ('))->toBe(1)
+            ->and($query->getBindings())->toBe(['5%', '5%', 5]);
+    });
+
+    it('leaves out a relation with exact columns alone for a token that is no whole number', function (): void {
+        // Without it, the subquery would match every person that has data at all.
+        expect(exactSearchPeople('erik', ['data.person_id'], ['email']))->toBe(['erik'])
+            ->and(exactSearch('erik', ['data.person_id'], ['email'])->toSql())->not->toContain('exists (');
+    });
+
+    it('matches nothing with a token no column can match', function (): void {
+        expect(exactSearchPeople('erik', ['id'], []))->toBe([])
+            ->and(exactSearchPeople('5', ['id'], []))->toBe(['erik'])
+            ->and(exactSearchPeople('5 erik', ['id'], []))->toBe([])
+            ->and(exactSearchPeople('', ['id'], []))->toHaveCount(6);
+    });
+
+    it('produces the SQL of before without exact columns', function (): void {
+        $group = '("search_test_people"."email" like ? escape \'!\' or exists (select * from "search_test_person_data"'
+            .' where "search_test_people"."id" = "search_test_person_data"."person_id"'
+            .' and ("search_test_person_data"."firstname" like ? escape \'!\' or "search_test_person_data"."lastname" like ? escape \'!\')))';
+        $query = SearchTestPersonModel::query()->filter(Builder::make()->custom('$personSearch', 'anna 12')->toArray());
+
+        expect($query->toSql())->toBe('select * from "search_test_people" where '.$group.' and '.$group)
+            ->and($query->getBindings())->toBe(['anna%', 'anna%', 'anna%', '12%', '12%', '12%']);
+    });
 });
 
 describe('TokenSearchFilterMethod on another connection', function (): void {
@@ -381,6 +530,19 @@ describe('TokenSearchFilterMethod on another connection', function (): void {
 
         // Two tokens, two relation paths: serviceUser and serviceUser.profile.
         expect(substr_count($sql, ' in (select '))->toBe(4);
+    });
+
+    it('matches an exact column of a relation on another connection in its whereIn subquery', function (): void {
+        $query = (new ExactSearchFilter('2', ['number', 'serviceUser.email'], ['id', 'serviceUser.id']))->apply(SearchTestAccountModel::query());
+
+        // Account 2 by its id, account 3 by the id of its service user.
+        expect($query->clone()->orderBy('id')->pluck('number')->all())->toBe(['A-2', 'A-3'])
+            ->and($query->toSql())->toBe(
+                'select * from "search_test_accounts" where ("search_test_accounts"."number" like ? escape \'!\' or "search_test_accounts"."id" = ?'
+                .' or "search_test_accounts"."service_user_id" in (select "users"."id" from "search_services"."users"'
+                .' where ("users"."email" like ? escape \'!\' or "users"."id" = ?) and "users"."deleted_at" is null))',
+            )
+            ->and($query->getBindings())->toBe(['2%', 2, '2%', 2]);
     });
 
     it('rejects a relation on another connection it cannot search', function (string $relation, string $type): void {

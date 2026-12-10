@@ -16,12 +16,14 @@ final readonly class SortField
      * @param  string  $column  the column of the list model, or the name of a relation field
      * @param  bool  $nullable  the column may hold NULL
      * @param  string|null  $relation  for a relation field: the relation and its column, `profile.personnel_number`
+     * @param  bool  $joined  for a relation field: page the list through a join when it is sorted by this field first
      */
     public function __construct(
         private string $column,
         private SortDirection $direction = SortDirection::Ascending,
         private bool $nullable = false,
         private ?string $relation = null,
+        private bool $joined = false,
     ) {}
 
     /**
@@ -57,6 +59,16 @@ final readonly class SortField
     }
 
     /**
+     * True for a relation field that pages the list through a join the
+     * related table's index drives, when the list is sorted by it first. As
+     * any other order column, it is a correlated subquery.
+     */
+    public function isJoined(): bool
+    {
+        return $this->joined && $this->relation !== null;
+    }
+
+    /**
      * The same field in the other direction.
      */
     public function reversed(): self
@@ -66,7 +78,16 @@ final readonly class SortField
             $this->direction === SortDirection::Ascending ? SortDirection::Descending : SortDirection::Ascending,
             $this->nullable,
             $this->relation,
+            $this->joined,
         );
+    }
+
+    /**
+     * The same field as a correlated subquery wherever it stands in the order.
+     */
+    public function withoutJoin(): self
+    {
+        return new self($this->column, $this->direction, $this->nullable, $this->relation);
     }
 
     /**
