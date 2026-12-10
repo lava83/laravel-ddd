@@ -2,6 +2,51 @@
 
 All notable changes to `laravel-ddd` will be documented in this file.
 
+## v1.8.0 - 2026-12-10
+
+This release adds two building blocks for list endpoints: a search token can match an integer column exactly, and a relation sort over a large list can be paged through a join that the related table's index drives. Lists that use neither are unchanged.
+
+### Added
+
+- **Exact match per search token (#75).** `TokenSearchFilterMethod::exactIntegerColumns()` (new, default `[]`) names the integer columns a token matches by `=` instead of `LIKE`, e.g. an id pasted into the search box. The comparison joins the OR group of that token, next to the `LIKE` columns, and every token must still match.
+  - Only a token of ASCII digits within PHP's integer range is compared, and it is bound as an integer. `12abc`, `-12`, `+12`, `1.0`, `1e3` and a digit string beyond `PHP_INT_MAX` add no comparison; the `LIKE` columns still apply to them.
+  - The filter decides that, never the database: MySQL and MariaDB compare a number column with the string `'12abc'` numerically and would match 12.
+  - Leading zeros do not count: `007` is 7.
+  - A column of a relation (`user.id`) is supported and shares the subquery of that relation with its `LIKE` columns, on another connection too.
+  - A token that no column can match, e.g. a word in a filter that only has exact columns, matches no row.
+  
+- **Relation sort through a join (#75).** `AcceptsSort::joinedRelationSortableFields()` (new, default `[]`) names the relation fields that page the list through a join when the list is sorted by them first. The database then reads the related table in the order of its index and stops when the page is full, where the subquery makes it evaluate and sort every row of the list.
+  - Supported are `BelongsTo` and `HasOne`, on the list's connection or on another one of the same server. A `HasOne` that matches several rows joins the one with the smallest value, once.
+  - The order and the cursors are those of the subquery: NULL is the greatest value, ties are broken by the other fields and the key. A cursor of one form works with the other, and cursors issued before stay valid.
+  - The related rows are a derived table with columns named after the package, so unqualified columns in filters and scopes of the list stay unambiguous, and the list selects its own columns. On MySQL and MariaDB the list is joined with `STRAIGHT_JOIN`.
+  - A page is read in up to five small queries instead of one large one. Eager loads run once per page, and `paginate()` leaves the query it was given untouched.
+  - `Sort::withoutJoin()` (new) returns to the subquery for a query that narrows the list to few rows.
+  - Measured on MariaDB 11.4 with 1.1 million list rows, 50 per page: a `BelongsTo` sort over all rows takes 2 to 10 ms instead of 2.3 to 3.6 s, a constrained `HasOne` sort 4 to 10 ms instead of 3.2 to 5.3 s.
+  
+- `Sort::fromArray()` takes the optional `$joined`. `SortField` takes an optional `$joined` and has `isJoined()` and `withoutJoin()`.
+- `RelationNotSortable` is also thrown when the sort is built with a joined field that is not a relation field. `AcceptsSort` builds the sort on every request, so a wrong name fails on the first one.
+
+### Internal
+
+- `Entity::isDirty()` counts the changes instead of calling `isNotEmpty()`, which PHPStan 2.4 reports as always true for a collection whose values may be NULL. The behaviour is the same.
+- The order and the cursor constraint of `Sort::paginate()` moved into the internal `Sort\SortQuery`, unchanged.
+
+### Limits
+
+- The join is for the wide list. On a list that filters narrow to few rows it is slower than the subquery, because the related index is read until enough list rows pass the filters: with three rows left, 0.3 s for a `BelongsTo` and 6 s for a constrained `HasOne` in the measurement above, against 1 to 5 ms. The package does not choose the form. Declare a field as joined only for a request that does not narrow the list, or call `withoutJoin()` in the read query.
+- The join needs an index on the related column, led by the columns the relation method constrains with `=`, e.g. `identifiers (driver, active, value)`, and an index on the foreign key of the list.
+- A value that many list rows share makes each page sort that group by the key. The join pays off for columns with few ties, such as an email.
+- The first page descending and the last ascending look for list rows without a value in key order. In a list where every row has one, that reads the whole list once.
+- A one-of-many `HasOne`, and a joined field that is not the first of the order, use the subquery.
+
+### Upgrade notes
+
+- No action required. A search filter without exact columns builds the SQL it built before, and a relation field is a subquery unless it is declared as joined.
+- A subclass of `TokenSearchFilterMethod` that already defines its own `exactIntegerColumns()`, and a form request that already defines its own `joinedRelationSortableFields()`, conflict with the new methods and have to rename them.
+- No config changes, no new dependency.
+
+**Full Changelog**: https://github.com/lava83/laravel-ddd/compare/v1.7.0...v1.8.0
+
 ## v1.7.0 - 2026-11-24
 
 This release lets a list sort by columns that hold NULL and by a column of a to-one relation, also on another connection of the same database server. Lists that sort only by NOT NULL columns of the list model are unchanged.
@@ -9,6 +54,7 @@ This release lets a list sort by columns that hold NULL and by a column of a to-
 ### Added
 
 - **Sort by columns that hold NULL (#72, #73).** `AcceptsSort::nullableSortableFields()` (new, default `[]`) declares the sortable columns that may hold NULL.
+  
   - NULL sorts as the greatest value: last ascending, first descending.
   - The read query pages with `$sort->paginate($query, $perPage)` instead of `$sort->apply($query)->cursorPaginate($perPage)`. `paginate()` builds the cursor constraint itself and walks every row exactly once in both directions, also when NULL rows span a page border.
   - `apply()` throws the new `Sort\Exceptions\SortNotApplicable` for an order with a field that may be NULL, because Laravel's `cursorPaginate()` would silently skip the NULL rows.
@@ -16,6 +62,7 @@ This release lets a list sort by columns that hold NULL and by a column of a to-
   - A unique field that may hold NULL no longer ends the order, so the key follows it.
   
 - **Sort by a column of a to-one relation (#72, #73).** `AcceptsSort::relationSortableFields()` (new, default `[]`) maps a public name to `relation.column`, e.g. `['personnel_number' => 'profile.personnel_number']`. The name is listed in `sortableFields()` too. Clients send the name, never the path.
+  
   - Supported are `BelongsTo` and `HasOne`. The value is a correlated subquery, `(SELECT MIN(column) FROM related WHERE <relation>)`, built as Laravel's `withMin()` builds it.
   - The constraints of the relation method and the global scopes of the related model apply, so a soft-deleted row counts as missing.
   - A list row without a related row sorts as NULL, so every relation field pages with `paginate()`.
@@ -24,14 +71,18 @@ This release lets a list sort by columns that hold NULL and by a column of a to-
   - **Another connection:** the related model may live on another connection of the same server, readable through the list's connection, which in practice means MySQL or MariaDB. A one-of-many `HasOne` works only on the list's connection.
   
 - **`Sort\Exceptions\RelationNotSortable`** (new, `LogicException`):
+  
   - A declared path that is not `relation.column` throws when the sort is built. `AcceptsSort` builds the sort on every request, so a wrong path fails on the first one.
   - An unknown relation, a relation that is not a `BelongsTo` or `HasOne` (`HasMany`, `BelongsToMany`, `MorphTo`, …), or a one-of-many `HasOne` on another connection throws when the list is sorted by the field.
   
 - **`Pagination\SortedCursorPaginator`** (new) is the page of `Sort::paginate()`, and `ReadModelCursorPaginator::fromPage()` takes it as before.
+  
   - It throws `CursorValueIsNull` for a nullable sort column that the list query did not select. A model would read that column as NULL and the cursor would skip rows.
   
 - **Select aliases in the cursor.** A sort field that is an alias of the select, such as a `withCount()` column, is compared by its expression in the cursor constraint, as Laravel does. MySQL, MariaDB and PostgreSQL take no alias in `WHERE`.
+  
 - `Sort::fromArray()` takes the optional `$nullable` and `$relations`, and `Sort::nullableCursorParameters()` is new. `SortField` takes an optional `$nullable` and `$relation` and has `isNullable()`, `relation()` and `reversed()`.
+  
 
 ### Limits
 

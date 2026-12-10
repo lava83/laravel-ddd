@@ -80,6 +80,23 @@ trait AcceptsSort
     }
 
     /**
+     * The names of {@see self::relationSortableFields()} that page the list
+     * through a join the related table's index drives, when the list is
+     * sorted by them first: for a large list, where the subquery of a relation
+     * field makes the database read and sort every row. It needs an index on
+     * the related column, and it is slow on a list that filters narrow to few
+     * rows. Return them only for a request that does not narrow the list, e.g.
+     * one without a search, or let the read query call `Sort::withoutJoin()`.
+     * The pages and the cursors are the same either way.
+     *
+     * @return list<string>
+     */
+    protected function joinedRelationSortableFields(): array
+    {
+        return [];
+    }
+
+    /**
      * `filled`, not `required`, on `sort.*`: it fails a blank field as well,
      * and Scramble does not take it for a required `sort[]`.
      *
@@ -102,7 +119,8 @@ trait AcceptsSort
      * The requested sort, or the key ascending for a missing or blank `sort`.
      *
      * @throws SortNotValid
-     * @throws RelationNotSortable a path of {@see self::relationSortableFields()} is not `relation.column`
+     * @throws RelationNotSortable a path of {@see self::relationSortableFields()} is not `relation.column`, or a
+     *                             name of {@see self::joinedRelationSortableFields()} is not one of them
      */
     public function sort(): Sort
     {
@@ -120,6 +138,7 @@ trait AcceptsSort
             $this->uniqueSortableFields(),
             $this->nullableSortableFields(),
             $this->relationSortableFields(),
+            $this->joinedRelationSortableFields(),
         );
     }
 

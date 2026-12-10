@@ -39,15 +39,7 @@ final class RelationSortValue
         // Sort::fromArray() has checked the path already.
         [$name, $column] = explode('.', $path, 2);
         $model = $list->getModel();
-        $relation = $model->isRelation($name) ? Relation::noConstraints(fn (): mixed => $model->{$name}()) : null;
-
-        if (! $relation instanceof Relation) {
-            throw RelationNotSortable::unknownRelation($field, $name, $model::class);
-        }
-
-        if (! ($relation instanceof BelongsTo && ! $relation instanceof MorphTo) && ! $relation instanceof HasOne) {
-            throw RelationNotSortable::notToOne($field, $name, get_debug_type($relation), $model::class);
-        }
+        $relation = self::relation($list, $field, $name);
 
         $related = $relation->getRelated();
         $otherConnection = CrossDatabaseTables::onOtherConnection($model, $related);
@@ -88,5 +80,30 @@ final class RelationSortValue
         }
 
         return $query;
+    }
+
+    /**
+     * The relation of the list model a field sorts by, without the constraint
+     * to one parent.
+     *
+     * @param  EloquentBuilder<*>  $list
+     * @return BelongsTo<*, *>|HasOne<*, *>
+     *
+     * @throws RelationNotSortable the relation is unknown or not to-one
+     */
+    public static function relation(EloquentBuilder $list, string $field, string $name): BelongsTo|HasOne
+    {
+        $model = $list->getModel();
+        $relation = $model->isRelation($name) ? Relation::noConstraints(fn (): mixed => $model->{$name}()) : null;
+
+        if (! $relation instanceof Relation) {
+            throw RelationNotSortable::unknownRelation($field, $name, $model::class);
+        }
+
+        if (! ($relation instanceof BelongsTo && ! $relation instanceof MorphTo) && ! $relation instanceof HasOne) {
+            throw RelationNotSortable::notToOne($field, $name, get_debug_type($relation), $model::class);
+        }
+
+        return $relation;
     }
 }

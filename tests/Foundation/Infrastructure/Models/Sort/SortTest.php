@@ -147,6 +147,53 @@ describe('Sort with fields that may be NULL', function (): void {
     });
 });
 
+describe('Sort with joined relation fields', function (): void {
+    it('marks the relation fields declared as joined', function (): void {
+        $sort = Sort::fromArray(
+            ['-owner_name', 'team_name', 'rank'],
+            ['rank', 'owner_name', 'team_name'],
+            'id',
+            relations: ['owner_name' => 'owner.name', 'team_name' => 'team.name'],
+            joined: ['owner_name'],
+        );
+
+        expect(array_map(fn (SortField $field): array => [$field->toString(), $field->isJoined()], $sort->orders()))
+            ->toBe([['-owner_name', true], ['team_name', false], ['rank', false], ['id', false]]);
+    });
+
+    it('joins no field by default', function (): void {
+        $sort = Sort::fromArray(['owner_name'], ['owner_name'], 'id', relations: ['owner_name' => 'owner.name']);
+
+        expect($sort->fields()[0]->isJoined())->toBeFalse();
+    });
+
+    it('rejects a joined field that is not a relation field, requested or not', function (): void {
+        expect(fn () => Sort::fromArray(['rank'], ['rank', 'owner_name'], 'id', relations: ['owner_name' => 'owner.name'], joined: ['owner_name', 'rank']))
+            ->toThrow(RelationNotSortable::class, 'Sort field "rank" is declared as joined, but is not a relation field.');
+    });
+
+    it('drops the join and keeps the order, the key and the unique fields', function (): void {
+        $sort = Sort::fromArray(
+            ['-owner_name', 'code', 'rank'],
+            ['rank', 'code', 'owner_name'],
+            'id',
+            unique: ['code'],
+            relations: ['owner_name' => 'owner.name'],
+            joined: ['owner_name'],
+        );
+        $subquery = $sort->withoutJoin();
+
+        expect($subquery->fields()[0]->isJoined())->toBeFalse()
+            ->and($sort->fields()[0]->isJoined())->toBeTrue()
+            ->and($subquery->key())->toBe('id')
+            ->and(sortOrders($subquery))->toBe(sortOrders($sort))
+            ->and(sortOrders($subquery))->toBe(['-owner_name', 'code'])
+            ->and($subquery->orders()[0]->relation())->toBe('owner.name')
+            ->and($subquery->cursorParameters())->toBe($sort->cursorParameters())
+            ->and($subquery->nullableCursorParameters())->toBe($sort->nullableCursorParameters());
+    });
+});
+
 describe('SortField', function (): void {
     it('prints itself as a client requests it', function (): void {
         expect((new SortField('rank'))->toString())->toBe('rank')
@@ -160,9 +207,22 @@ describe('SortField', function (): void {
     });
 
     it('reverses its direction and keeps the rest', function (): void {
-        $reversed = (new SortField('owner_name', SortDirection::Descending, relation: 'owner.name'))->reversed();
+        $reversed = (new SortField('owner_name', SortDirection::Descending, relation: 'owner.name', joined: true))->reversed();
 
-        expect([$reversed->toString(), $reversed->isNullable(), $reversed->relation()])->toBe(['owner_name', true, 'owner.name'])
+        expect([$reversed->toString(), $reversed->isNullable(), $reversed->relation(), $reversed->isJoined()])->toBe(['owner_name', true, 'owner.name', true])
             ->and((new SortField('rank'))->reversed()->toString())->toBe('-rank');
+    });
+
+    it('is joined only as a relation field', function (): void {
+        expect((new SortField('owner_name', relation: 'owner.name', joined: true))->isJoined())->toBeTrue()
+            ->and((new SortField('owner_name', relation: 'owner.name'))->isJoined())->toBeFalse()
+            ->and((new SortField('rank', joined: true))->isJoined())->toBeFalse();
+    });
+
+    it('drops the join and keeps the rest', function (): void {
+        $field = (new SortField('owner_name', SortDirection::Descending, relation: 'owner.name', joined: true))->withoutJoin();
+
+        expect([$field->toString(), $field->isNullable(), $field->relation(), $field->isJoined()])->toBe(['-owner_name', true, 'owner.name', false])
+            ->and((new SortField('score', nullable: true))->withoutJoin()->isNullable())->toBeTrue();
     });
 });

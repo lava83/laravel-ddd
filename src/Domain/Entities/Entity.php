@@ -307,7 +307,8 @@ abstract class Entity implements Stringable
 
     public function isDirty(): bool
     {
-        return $this->dirty->isNotEmpty();
+        // Not isNotEmpty(): Laravel declares that it asserts first() to be a value, and as a value may be NULL, PHPStan reads the call as always true.
+        return $this->dirty->count() > 0;
     }
 
     /**
