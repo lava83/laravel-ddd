@@ -9,7 +9,6 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Pagination\Cursor;
 use Illuminate\Pagination\CursorPaginator;
 use Illuminate\Pagination\Paginator;
-use Illuminate\Support\Str;
 use Lava83\LaravelDdd\Infrastructure\Models\Sort\Enums\SortDirection;
 use Lava83\LaravelDdd\Infrastructure\Models\Sort\Exceptions\RelationNotSortable;
 use Lava83\LaravelDdd\Infrastructure\Models\Sort\Exceptions\SortNotApplicable;
@@ -246,163 +245,15 @@ final readonly class Sort
             ? array_map(fn (SortField $field): SortField => $field->reversed(), $this->orders())
             : $this->orders();
 
-        $operands = self::operands($query, $orders);
-        $grammar = $query->getQuery()->getGrammar();
-        // PostgreSQL sorts NULL as the greatest value already, and does not take an alias in an expression.
-        $placeNulls = $query->getModel()->getConnection()->getDriverName() !== 'pgsql';
-
         $query->reorder();
+        SortQuery::apply($query, $orders, $cursor);
 
-        foreach ($orders as $field) {
-            $direction = $field->direction()->value;
-            $column = $operands[$field->column()]['order'];
-
-            if ($field->isNullable() && $placeNulls) {
-                $query->orderByRaw('case when '.$grammar->wrap($column).' is null then 1 else 0 end '.$direction);
-            }
-
-            $query->orderBy($column, $direction);
-        }
-
-        if ($cursor !== null) {
-            self::whereAfter($query, $orders, $operands, $cursor);
-        }
-
-        $query->limit($perPage + 1);
-
-        return new SortedCursorPaginator($query->get(), $perPage, $cursor, [
+        return new SortedCursorPaginator($query->limit($perPage + 1)->get(), $perPage, $cursor, [
             'path' => Paginator::resolveCurrentPath(),
             'cursorName' => $cursorName,
             'parameters' => $this->cursorParameters(),
             'nullableParameters' => $this->nullableCursorParameters(),
-            'parameterAttributes' => array_filter(array_map(
-                fn (array $operand): ?string => $operand['attribute'],
-                $operands,
-            )),
+            'parameterAttributes' => SortQuery::attributes($orders),
         ]);
-    }
-
-    /**
-     * What each order field is ordered and compared by: the column, see
-     * {@see self::comparable()}, or for a relation field its alias and its
-     * subquery, which is selected here.
-     *
-     * @template TModel of Model
-     *
-     * @param  EloquentBuilder<TModel>  $query
-     * @param  list<SortField>  $orders
-     * @return array<string, array{order: string, compare: string, bindings: list<mixed>, attribute: string|null}>
-     *
-     * @throws RelationNotSortable
-     */
-    private static function operands(EloquentBuilder $query, array $orders): array
-    {
-        $grammar = $query->getQuery()->getGrammar();
-        $operands = [];
-
-        foreach ($orders as $field) {
-            $relation = $field->relation();
-
-            if ($relation === null) {
-                $operands[$field->column()] = ['order' => $field->column(), 'compare' => self::comparable($query, $field->column()), 'bindings' => [], 'attribute' => null];
-
-                continue;
-            }
-
-            $value = RelationSortValue::query($query, $field->column(), $relation);
-            $alias = self::RELATION_ALIAS_PREFIX.$field->column();
-            $sql = '('.$value->toSql().')';
-            $bindings = $value->getBindings();
-
-            // As withAggregate() does: without it, the list would select the relation field alone.
-            if ($query->getQuery()->columns === null) {
-                $query->select($query->qualifyColumn('*'));
-            }
-
-            $query->selectRaw($sql.' as '.$grammar->wrap($alias), $bindings);
-            $operands[$field->column()] = ['order' => $alias, 'compare' => $sql, 'bindings' => $bindings, 'attribute' => $alias];
-        }
-
-        return $operands;
-    }
-
-    /**
-     * What a field of the list is compared by in the cursor constraint: the
-     * column, or what the select names so, e.g. the subquery of `withCount()`,
-     * as a WHERE clause takes no alias. Resolved as Laravel's cursor
-     * pagination does, so its limit applies here too: the bindings of such an
-     * expression do not come along.
-     *
-     * @param  EloquentBuilder<*>  $query
-     */
-    private static function comparable(EloquentBuilder $query, string $column): string
-    {
-        $grammar = $query->getQuery()->getGrammar();
-
-        foreach ($query->getQuery()->getColumns() as $selected) {
-            $position = strripos($selected, ' as ');
-
-            if ($position === false) {
-                continue;
-            }
-
-            $alias = substr($selected, $position + 4);
-
-            if ($alias === $column || $alias === $grammar->wrap($column)) {
-                $original = substr($selected, 0, $position);
-
-                return Str::contains($original, ['(', ')']) ? $original : $grammar->wrap($original);
-            }
-        }
-
-        return $grammar->wrap($column);
-    }
-
-    /**
-     * Keeps the rows after the cursor row: after its value in the first
-     * field, or with its value and after it in the next field, down to the
-     * last. NULL is the greatest value: after a value ascending comes NULL,
-     * after NULL descending every value.
-     *
-     * @template TModel of Model
-     *
-     * @param  EloquentBuilder<TModel>  $query
-     * @param  non-empty-list<SortField>  $orders
-     * @param  array<string, array{order: string, compare: string, bindings: list<mixed>, attribute: string|null}>  $operands
-     */
-    private static function whereAfter(EloquentBuilder $query, array $orders, array $operands, Cursor $cursor): void
-    {
-        $field = $orders[0];
-        $rest = array_slice($orders, 1);
-        ['compare' => $sql, 'bindings' => $bindings] = $operands[$field->column()];
-        $value = $cursor->parameter($field->column());
-        $ascending = $field->direction() === SortDirection::Ascending;
-
-        $query->where(function (EloquentBuilder $query) use ($field, $rest, $operands, $cursor, $sql, $bindings, $value, $ascending): void {
-            if ($value === null) {
-                if (! $ascending) {
-                    $query->whereRaw($sql.' is not null', $bindings);
-                } elseif ($rest === []) {
-                    // Nothing comes after NULL in the last field: an empty group would constrain nothing.
-                    $query->whereRaw('0 = 1');
-                }
-            } else {
-                $query->whereRaw($sql.($ascending ? ' > ?' : ' < ?'), [...$bindings, $value]);
-
-                if ($ascending && $field->isNullable()) {
-                    $query->orWhereRaw($sql.' is null', $bindings);
-                }
-            }
-
-            if ($rest !== []) {
-                $query->orWhere(function (EloquentBuilder $query) use ($rest, $operands, $cursor, $sql, $bindings, $value): void {
-                    $value === null
-                        ? $query->whereRaw($sql.' is null', $bindings)
-                        : $query->whereRaw($sql.' = ?', [...$bindings, $value]);
-
-                    self::whereAfter($query, $rest, $operands, $cursor);
-                });
-            }
-        });
     }
 }
