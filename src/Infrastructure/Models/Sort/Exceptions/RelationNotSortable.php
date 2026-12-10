@@ -8,14 +8,19 @@ use LogicException;
 
 /**
  * A relation field of a sort is declared wrong: not `relation.column`, not a
- * relation of the list model, or a relation that has more than one row per
- * list row.
+ * relation of the list model, a relation that has more than one row per list
+ * row, or a field declared as joined that is no relation field.
  */
 class RelationNotSortable extends LogicException
 {
     public static function malformedPath(string $field, string $path): self
     {
         return new self("Sort field \"{$field}\": \"{$path}\" must be a relation of the list model and a column of it, as in \"profile.personnel_number\".");
+    }
+
+    public static function joinedWithoutRelation(string $field): self
+    {
+        return new self("Sort field \"{$field}\" is declared as joined, but is not a relation field.");
     }
 
     public static function unknownRelation(string $field, string $relation, string $model): self

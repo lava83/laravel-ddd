@@ -30,6 +30,9 @@ use Lava83\LaravelDdd\Infrastructure\Models\Filter\Methods\Exceptions\RelationNo
  * a LIKE with `!` as escape character, so `%`, `_` and `!` in a token are
  * literals on MySQL/MariaDB, SQLite and PostgreSQL alike. Case sensitivity
  * follows the column collation; PostgreSQL's LIKE is always case-sensitive.
+ *
+ * A token that is a whole number also matches the columns of
+ * {@see self::exactIntegerColumns()} by `=`, in the OR group of that token.
  */
 abstract class TokenSearchFilterMethod implements FilterMethod
 {
@@ -54,6 +57,25 @@ abstract class TokenSearchFilterMethod implements FilterMethod
      * @return list<string>
      */
     abstract protected function columns(): array;
+
+    /**
+     * The integer columns a token matches exactly, by `=` instead of LIKE:
+     * an id pasted into the search box. Named as {@see self::columns()}, a
+     * column of the model (`id`) or of a relation (`user.id`).
+     *
+     * Only a token of ASCII digits within PHP's integer range is compared,
+     * and it is bound as an integer; leading zeros are dropped (`007` is 7).
+     * Any other token (`12abc`, `-12`, `1.0`, `1e3`, a longer digit string)
+     * adds no comparison for these columns. The package decides that, never
+     * the database: MySQL and MariaDB compare a number column with the string
+     * `'12abc'` numerically, so it would match 12.
+     *
+     * @return list<string>
+     */
+    protected function exactIntegerColumns(): array
+    {
+        return [];
+    }
 
     /**
      * {@see SearchMode::Prefix} can use a B-tree index, {@see SearchMode::Contains} scans.
@@ -99,22 +121,41 @@ abstract class TokenSearchFilterMethod implements FilterMethod
      */
     public function apply(Builder $query): Builder
     {
-        $columns = $this->columnsByRelation();
+        $like = self::byRelation($this->columns());
+        $exact = self::byRelation($this->exactIntegerColumns());
+        $relations = array_keys($like + $exact);
 
         foreach ($this->tokens() as $token) {
             $pattern = $this->pattern($token);
+            $integer = $exact === [] ? null : self::integer($token);
 
-            $query->where(function (Builder $query) use ($columns, $pattern): void {
-                foreach ($columns as $relation => $relationColumns) {
+            $query->where(function (Builder $query) use ($like, $exact, $relations, $pattern, $integer): void {
+                foreach ($relations as $relation) {
+                    $likeColumns = $like[$relation] ?? [];
+                    $exactColumns = $integer === null ? [] : $exact[$relation] ?? [];
+
+                    // A relation with exact columns alone and a token that is no integer: nothing can match there.
+                    if ($likeColumns === [] && $exactColumns === []) {
+                        continue;
+                    }
+
+                    $match = function (Builder $query) use ($likeColumns, $pattern, $exactColumns, $integer): void {
+                        $this->orLike($query, $likeColumns, $pattern);
+                        $this->orEqual($query, $exactColumns, $integer);
+                    };
+
                     if ($relation === '') {
-                        $this->orLike($query, $relationColumns, $pattern);
+                        $match($query);
 
                         continue;
                     }
 
-                    $this->orWhereRelated($query, $relation, fn (Builder $related) => $related->where(
-                        fn (Builder $related) => $this->orLike($related, $relationColumns, $pattern),
-                    ));
+                    $this->orWhereRelated($query, $relation, fn (Builder $related) => $related->where($match));
+                }
+
+                // Without this, the empty group of a token no column can match would constrain nothing.
+                if ($exact !== [] && $query->getQuery()->wheres === []) {
+                    $query->whereRaw('0 = 1');
                 }
             });
         }
@@ -199,13 +240,14 @@ abstract class TokenSearchFilterMethod implements FilterMethod
      * The columns grouped by relation, the model's own under `''`, so a
      * relation costs one subquery per token, not one per column.
      *
+     * @param  list<string>  $columns
      * @return array<string, list<string>>
      */
-    private function columnsByRelation(): array
+    private static function byRelation(array $columns): array
     {
         $grouped = [];
 
-        foreach ($this->columns() as $column) {
+        foreach ($columns as $column) {
             $separator = strrpos($column, '.');
 
             if ($separator === false) {
@@ -218,6 +260,24 @@ abstract class TokenSearchFilterMethod implements FilterMethod
         }
 
         return $grouped;
+    }
+
+    /**
+     * The token as an integer, null unless it is ASCII digits only and within
+     * PHP's integer range. Leading zeros do not count.
+     */
+    private static function integer(string $token): ?int
+    {
+        if (! ctype_digit($token)) {
+            return null;
+        }
+
+        $digits = ltrim($token, '0');
+        $digits = $digits === '' ? '0' : $digits;
+        $integer = (int) $digits;
+
+        // Beyond PHP_INT_MAX the cast saturates, and the digits no longer read the same.
+        return (string) $integer === $digits ? $integer : null;
     }
 
     /**
@@ -265,6 +325,20 @@ abstract class TokenSearchFilterMethod implements FilterMethod
 
         foreach ($columns as $column) {
             $query->orWhereRaw($grammar->wrap($query->qualifyColumn($column))." like ? escape '".self::ESCAPE."'", [$pattern]);
+        }
+    }
+
+    /**
+     * The comparison is qualified with the table, as the LIKE is, and the
+     * value bound as an integer.
+     *
+     * @param  Builder<Model>  $query
+     * @param  list<string>  $columns
+     */
+    private function orEqual(Builder $query, array $columns, ?int $integer): void
+    {
+        foreach ($columns as $column) {
+            $query->orWhere($query->qualifyColumn($column), '=', $integer);
         }
     }
 }
