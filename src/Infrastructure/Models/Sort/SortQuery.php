@@ -16,7 +16,7 @@ use Lava83\LaravelDdd\Infrastructure\Models\Sort\Exceptions\RelationNotSortable;
  * after a cursor. A relation field is selected as its correlated subquery,
  * see {@see RelationSortValue}.
  *
- * @internal used by {@see Sort}
+ * @internal used by {@see Sort} and {@see RelationSortJoin}
  */
 final class SortQuery
 {

@@ -69,9 +69,10 @@ final readonly class Sort
      * @param  list<string>  $unique  the sortable columns that are unique per row, e.g. `email` with a unique index
      * @param  list<string>  $nullable  the sortable columns that may hold NULL
      * @param  array<string, string>  $relations  the sortable fields that are a column of a to-one relation, by name: `['personnel_number' => 'profile.personnel_number']`
+     * @param  list<string>  $joined  the names of `$relations` that page the list through a join when it is sorted by them first, see {@see self::paginate()}
      *
      * @throws SortNotValid
-     * @throws RelationNotSortable a path of `$relations` is not `relation.column`
+     * @throws RelationNotSortable a path of `$relations` is not `relation.column`, or a name of `$joined` is not one of `$relations`
      */
     public static function fromArray(
         array $fields,
@@ -80,11 +81,18 @@ final readonly class Sort
         array $unique = [],
         array $nullable = [],
         array $relations = [],
+        array $joined = [],
     ): self {
         // Every declared path, not only the requested ones, so a wrong one fails on any sort.
         foreach ($relations as $name => $path) {
             if (preg_match('/^[^.]+\.[^.]+$/', $path) !== 1) {
                 throw RelationNotSortable::malformedPath($name, $path);
+            }
+        }
+
+        foreach ($joined as $name) {
+            if (! array_key_exists($name, $relations)) {
+                throw RelationNotSortable::joinedWithoutRelation($name);
             }
         }
 
@@ -114,6 +122,7 @@ final readonly class Sort
                 $column === $field ? SortDirection::Ascending : SortDirection::Descending,
                 in_array($column, $nullable, true),
                 $relations[$column] ?? null,
+                in_array($column, $joined, true),
             );
         }
 
@@ -123,6 +132,20 @@ final readonly class Sort
     public function key(): string
     {
         return $this->key;
+    }
+
+    /**
+     * The same sort with every relation field as a correlated subquery, for a
+     * query that narrows the list to few rows: see {@see self::paginate()}.
+     * The order and the cursors stay the same.
+     */
+    public function withoutJoin(): self
+    {
+        return new self(
+            $this->key,
+            array_map(fn (SortField $field): SortField => $field->withoutJoin(), $this->fields),
+            $this->unique,
+        );
     }
 
     /**
@@ -226,6 +249,14 @@ final readonly class Sort
      * its name, the cursor value is read from there. The columns of the list
      * model stay as they are.
      *
+     * A relation field is a correlated subquery, which the database evaluates
+     * and sorts for every row of the list. A list sorted first by a relation
+     * field declared as joined is paged through a join instead, read in the
+     * order of the related table's index: fast on a large list, slow on one
+     * that filters narrow to few rows, see {@see RelationSortJoin}. Both give
+     * the same pages and take the same cursors. That form leaves `$query`
+     * untouched and runs several queries per page.
+     *
      * @template TModel of Model
      *
      * @param  EloquentBuilder<TModel>  $query
@@ -245,10 +276,18 @@ final readonly class Sort
             ? array_map(fn (SortField $field): SortField => $field->reversed(), $this->orders())
             : $this->orders();
 
-        $query->reorder();
-        SortQuery::apply($query, $orders, $cursor);
+        $join = $orders[0]->isJoined() ? RelationSortJoin::for($query, $orders[0]) : null;
 
-        return new SortedCursorPaginator($query->limit($perPage + 1)->get(), $perPage, $cursor, [
+        if ($join !== null) {
+            $items = $join->rows($query, $orders, $perPage + 1, $cursor);
+        } else {
+            $query->reorder();
+            SortQuery::apply($query, $orders, $cursor);
+
+            $items = $query->limit($perPage + 1)->get();
+        }
+
+        return new SortedCursorPaginator($items, $perPage, $cursor, [
             'path' => Paginator::resolveCurrentPath(),
             'cursorName' => $cursorName,
             'parameters' => $this->cursorParameters(),
