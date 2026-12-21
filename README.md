@@ -652,7 +652,7 @@ final class EloquentArticleRepository extends Repository implements ArticleRepos
 }
 ```
 
-The Domain knows no user and no request. Bind `Infrastructure\Contracts\AuditContext` to tell the audit log who made the change and in which context; it is asked once per save or delete. The package binds a context that returns nothing.
+The Domain knows no user and no request. Bind `Infrastructure\Contracts\AuditContext` to tell the audit log who made the change and in which context; it is asked once per save or delete, and once per call of the [recorder](#recording-an-event-without-a-save). The package binds a context that returns nothing.
 
 ```php
 use Lava83\LaravelDdd\Infrastructure\Audit\AuditActor;
@@ -690,11 +690,11 @@ $this->app->bind(AuditContext::class, RequestAuditContext::class);
 | `change_set_id` | UUIDv7, the same on every row of one save |
 | `aggregate_type` | the alias from `AggregateTypeMap` |
 | `aggregate_id` | the identity after the save, so an integer key the database assigned |
-| `aggregate_version` | the version after the save |
-| `operation` | `created`, `updated`, `deleted`, or `command` for an API-backed save |
+| `aggregate_version` | the version after the save; null for `recorded` |
+| `operation` | `created`, `updated`, `deleted`, `command` for an API-backed save, or `recorded` for an [event without a save](#recording-an-event-without-a-save) |
 | `event_name`, `event_version` | null without an event |
 | `payload` | the event data as JSON |
-| `changes` | `{"<property>": {"old": …, "new": …}}`; for `created` every property with `old` null; null for `deleted` and for an event that changed nothing |
+| `changes` | `{"<property>": {"old": …, "new": …}}`; for `created` every property with `old` null; null for `deleted`, `recorded` and for an event that changed nothing |
 | `actor_type`, `actor_id`, `context` | from the `AuditContext` |
 | `occurred_on` | from the event, else the time of the save |
 | `recorded_at` | the time of the write |
@@ -736,9 +736,44 @@ An `ApiRepository` that implements `AuditedRepository` writes the row of each ev
 
 A transaction you have open on the audit connection takes the rows with it when it rolls back, although the calls happened; an exception from a failing command does that too if it leaves your transaction. If you save API-backed aggregates inside such transactions, give the audit log a connection of its own: a second entry in `config/database.php`, which may point at the same database, named in `laravel-ddd.audit.api_connection`. It has its own session and commits independently of yours.
 
+### Recording an event without a save
+
+Some facts belong to an aggregate but are no save of it, such as a login. `Infrastructure\Audit\AuditRecorder` writes the audit row for such an event without loading or saving the aggregate:
+
+```php
+use Lava83\LaravelDdd\Infrastructure\Audit\AuditRecorder;
+
+final readonly class RecordLogin
+{
+    public function __construct(private AuditRecorder $recorder) {}
+
+    public function handle(Login $login): void
+    {
+        // A login must not fail because of the audit log, so the event is built inside rescue() too.
+        rescue(fn () => $this->recorder->record(
+            User::class,
+            new UserLoggedIn(UserId::fromValue($login->user->getAuthIdentifier()), ['guard' => $login->guard]),
+        ));
+    }
+}
+```
+
+The first argument is the class of the aggregate, not an alias and not a model. It must extend `Domain\Entities\Aggregate` (otherwise `NotAnAggregate`) and be in the `AggregateTypeMap` (otherwise `AggregateTypeNotMapped`). The identity comes from the event's `aggregateId()`. Further events of the same call (`record(User::class, $first, $second)`) share its change set.
+
+The row has the operation `recorded`, and `aggregate_version` and `changes` are null. Everything else, including actor, context, serialization and redaction, is as for a save. Further operations may follow in a minor release, so give a `match` over `AuditOperation` a default arm.
+
+- **Connection:** the default one, or the one you name: `$recorder->onConnection('audit')->record(…)`. It returns a new recorder and leaves the original as it was. The audit table must exist there.
+- **Transaction:** the rows are rolled back with a transaction you have open on that connection; without one they are committed at once.
+- **Failure:** a faulty event throws before anything is written, and a failing write throws too. The recorder does not call `report()` itself. The write has a savepoint of its own, so with `rescue()` around the call, as above, your open transaction goes on, on PostgreSQL too.
+- **No dispatch:** the recorder only writes the rows. Dispatch the event yourself if listeners should see it.
+
+Do not record an event that an audited repository already saves: it would be in the log twice.
+
+Reads can be recorded the same way, with an event such as `PatientFileViewed`. The package does not do it for you. Reads can be many: the volume of the table, its retention and its purging are yours to plan.
+
 ### Not covered
 
-Relaying events from the table (an outbox worker), a read side for it, retention and purging of rows, logging reads, and writes that bypass the repositories (query builder, `Model::save()`). Those stay with your application.
+Relaying events from the table (an outbox worker), a read side for it, retention and purging of rows, logging reads on its own, facts without a known aggregate (a failed login for an unknown address), and writes that bypass the repositories (query builder, `Model::save()`). Those stay with your application.
 
 ## Cursor pagination for read models
 
