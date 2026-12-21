@@ -764,7 +764,7 @@ The row has the operation `recorded`, and `aggregate_version` and `changes` are 
 
 - **Connection:** the default one, or the one you name: `$recorder->onConnection('audit')->record(…)`. It returns a new recorder and leaves the original as it was. The audit table must exist there.
 - **Transaction:** the rows are rolled back with a transaction you have open on that connection; without one they are committed at once.
-- **Failure:** a faulty event throws before anything is written, and a failing write throws too. The recorder does not call `report()` itself. The write has a savepoint of its own, so with `rescue()` around the call, as above, your open transaction goes on, on PostgreSQL too.
+- **Failure:** a faulty event throws before any row is inserted, and a failing write throws too. The recorder does not call `report()` itself. Everything it does, asking your `AuditContext` included, runs in a savepoint of its own, so with `rescue()` around the call, as above, your open transaction goes on, on PostgreSQL too. The savepoint is on the connection of the recorder: a query of your `AuditContext` that fails on another connection is not covered by it.
 - **No dispatch:** the recorder only writes the rows. Dispatch the event yourself if listeners should see it.
 
 Do not record an event that an audited repository already saves: it would be in the log twice.
