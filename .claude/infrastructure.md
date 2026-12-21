@@ -138,6 +138,7 @@ The base gives you protected building blocks; the public read/write surface is y
 
 - `saveEntity(Aggregate): Model` — maps to a model, persists **only if the aggregate is dirty or the row is new**, re-hydrates the aggregate, then runs the `syncDependencies()` hook, and finally dispatches the aggregate's uncommitted events
 - `syncDependencies(Aggregate, Model)` — **no-op extension hook** run inside `saveEntity()` after the row is persisted and *before* events dispatch; override it to persist dependent rows (child records, pivot rows) that belong to the same write. See the Rules below.
+- A repository that implements `Contracts\AuditedRepository` runs `saveEntity()`, `deleteEntity()` and `deleteRelatedEntity()` in a transaction of its own and writes audit rows in it; see "Audit log" below. Without the interface the three behave as before (no transaction, same queries).
 - `deleteEntity(Aggregate)`, `deleteEntities(Collection)`, `deleteRelatedEntity(Aggregate, string $relation, int|string $relatedId)`
 - Saving or deleting an aggregate whose row was deleted after it was loaded throws `EntityNotFound` (row gone) or `ModelWasDeleted` (row soft-deleted) from `makeModel()`, before anything is written or dispatched, even for a clean aggregate. Restoring a trashed row is the caller's explicit decision, never a side effect of `save()`.
 - `updateWithVersionGuard(Aggregate, Model)`, `dispatchUncommittedEvents(Aggregate)`, `syncEntityFromModel(Aggregate, Model)`, `makeModel(Aggregate): Model`
@@ -189,6 +190,7 @@ Rules:
 
 - Wrap every write in `DB::transaction()`. The base class does not open one — and event dispatch is now deferred to that transaction's commit (see Domain events), so the wrapper is what buys correct ordering and rollback safety, not just atomicity.
 - Sync dependent rows (child records, pivot rows) by **overriding `syncDependencies(Aggregate, Model)`**, not after `saveEntity()` returns. The hook runs inside `saveEntity()` after the aggregate's own row is persisted and before its events dispatch, so relations are in place before any listener sees the event. The `$model` argument is the just-persisted row — associate related records to it.
+- **Trap — the aggregate in memory after a rollback.** `persistDirtyEntity()` hydrates the aggregate right after its own row is written. An exception after that point (in `syncDependencies()`, or in an audited repository while the audit rows are written) rolls the rows back, but the aggregate stays clean, persisted and at the new version. Reload it before retrying: saving it again skips the write (clean), fails the version guard (dirty) or, for an aggregate that was new, throws `EntityNotFound` from `makeModel()`.
 - Bind the domain contract to the Eloquent implementation in a service provider.
 
 ## Domain events
@@ -221,7 +223,57 @@ Because the guard keys off `persistedVersion()`, several in-memory mutations col
 
 `Api\ApiClient` is the one door to the API: `get/post/put/patch/delete`, authentication through `Api\Auth\ApiAuthenticator`, status → `Api\Exceptions\*` mapping, GET-only retries (`ApiClientConfig::$readAttempts` is the *total* number of attempts), one repeat after a 401 only for a `RefreshableAuthenticator`. `ClientCredentialsAuthenticator` caches the token as a string under a key derived from base URL and client id.
 
+- An `ApiRepository` that implements `AuditedRepository` writes audit rows after each successful command; see "Audit log", API-backed.
+
 Tests: `tests/Foundation/Infrastructure/{Api,Repositories/ApiRepositoryTest.php,Models/RemoteModelTest.php}`, fixtures `tests/Fixtures/Infrastructure/Api`.
+
+## Audit log
+
+Opt-in per repository: `Contracts\AuditedRepository` (a marker interface). Every domain event of a save is recorded with the state change of that save in an audit table, in the transaction of the aggregate (issue #78). The table is shaped so it can later serve as an outbox (one row per event, ordered per aggregate); relaying from it is not part of the package.
+
+Pieces:
+
+- `Audit\AggregateTypeMap` — `map(array<alias, class-string>, bool $merge = true)`, `aliases()`, `aliasFor(class-string): string`. Static methods over a container singleton (bound in `LaravelDddServiceProvider`), so the map starts empty with every application instance, unlike `Relation::morphMap()`. Exact class match; an unmapped class throws `Audit\Exceptions\AggregateTypeNotMapped` (`LogicException`).
+- `Contracts\AuditContext` — `actor(): ?Audit\AuditActor` (`type()`, `id(): int|string`) and `context(): array<string, mixed>`. Bound with `bindIf()` to `Audit\NullAuditContext`, not as a singleton: actor and context are per request or job. Asked once per change set.
+- `Audit\AuditLog` (`@internal`) opens an `Audit\AuditChangeSet` (`@internal`): alias, actor, context, a UUIDv7 change set id and the captured state change. `Audit\AuditSerializer` (`@internal`) holds the serialization rule and the redaction. `Audit\Enums\AuditOperation`: `created`, `updated`, `deleted`, `command`.
+- Config: `laravel-ddd.audit.table` (default `audit_log`; null and an empty value fall back to it, in the migration as in `AuditLog`), `laravel-ddd.audit.api_connection` (null: the default connection).
+- Migration `database/migrations/create_audit_log_table.php.stub`, published through `hasMigration()` under the tag `ddd-migrations` (spatie names tags after the short package name, as `ddd-config`). It runs on the default connection; the table must exist on every connection whose models are audited, so a consumer copies the migration per further connection and sets `protected $connection`. Columns and indexes: see the stub. The indexes are named explicitly, `<prefix><table>_<aggregate|change_set_id|occurred_on>_index`: Laravel's default for the composite one is longer than the 64 characters of MySQL and MariaDB for a table name over 12 characters. The table is part of the name because PostgreSQL and SQLite want index names unique beyond the table; a name over 63 characters (PostgreSQL, which cuts silently), or one with anything but lowercase letters, digits and underscores, carries `audit_<md5 of prefix and table>` instead. Replacing characters, as Laravel's default does, would give `tenant-a_audit_log` and `tenant_a_audit_log`, or `Audit_Log` and `audit_log`, the same index names; a dot would be split by `Grammar::wrap()`. Dates are `dateTime(…, 6)`, written as `Y-m-d H:i:s.u` in the app timezone, like Eloquent writes them.
+
+Database-backed path (`Repository`):
+
+1. `makeModel()` runs before the transaction: the connection is known only from the model.
+2. `$model->getConnection()->transaction()` (a savepoint inside the caller's transaction).
+3. `AuditLog::changeSet()` resolves the alias, asks the context hook and captures the raw state change: `created` → `auditState()['state']`, `updated` → `dirty()->all()`, `deleted` → none. It serializes it once as a pre-flight check, so a missing alias or a value that cannot be stored throws before anything is written and the aggregate in memory stays untouched.
+4. Write as before (`persistDirtyEntity()` when dirty or new, then `syncDependencies()`).
+5. `rows()` serializes the captured state change again, now that child entities may carry the key `syncDependencies()` gave them through `idFromPersistence()` (same object references), and builds one row per uncommitted event, or one row without an event for `created`, `deleted` and a non-empty state change. `aggregate_id` and `aggregate_version` are read from the aggregate after the write, so an integer key is the assigned one. Payloads are serialized here, after the write.
+6. `insert()`, then `dispatchUncommittedEvents()` as before (still after the outermost commit).
+
+`deleteRelatedEntity()` is recorded as `updated` with the change `{<relation>: {old: <related id>, new: null}}` (decided in #78). `changes` is null for `deleted`, and for an event that changed no state.
+
+API-backed path (`ApiRepository::persistCommands()`), when audited and there are events:
+
+- The change set and all rows are built **before the first command** (pre-flight): a missing alias or an unstorable value throws before anything is sent. The rows carry the state of that moment; `aggregate_version` is null.
+- After each successful command its row is inserted through `AuditChangeSet::attempt()`: `rescue()` around `$connection->transaction()`. The transaction makes the write a savepoint when the caller has one open, so a failing statement rolls back only the savepoint; on PostgreSQL it would otherwise abort the caller's transaction (`25P02`), and the deferred events would be lost with it. The failure is reported, the save goes on: throwing would leave the events on the aggregate, and a second save would send the commands again (decided in #78).
+- After `hydrate()` of the last response, `rebind()` sets `aggregate_id` and `aggregate_version` on every row of the change set (an integer key comes from the API), again through `attempt()`.
+- A failing command writes no row for itself or the commands after it; earlier rows stay, with `aggregate_version` null, unless a transaction of the caller on the audit connection rolls back.
+- That transaction takes the rows with it although the calls happened: `attempt()` is only a savepoint in it. The package cannot prevent that on a shared connection. The way out is `laravel-ddd.audit.api_connection` naming a connection entry of its own; it may point at the same database, has its own session and commits independently.
+
+Serialization rule (`AuditSerializer::value()`): scalars and null as they are; `Id` → `value()`; `UuidInterface` → string; `Entity` → `{id, state}` from `auditState()`, recursively and redacted; `BackedEnum` → value; `DateTimeInterface` → ATOM; any other `ValueObject` → `jsonSerialize()` (not `value()`/`toArray()`: `Email`, `Link` and `Phonenumber` return a `Stringable` from `value()`; Stefan, 21.12.2026); arrays, `Collection`, `Arrayable` and `JsonSerializable` element by element. Anything else throws `Audit\Exceptions\ValueNotAuditable` (`LogicException`), and so does a `JsonSerializable` that returns itself. JSON is encoded with `JSON_THROW_ON_ERROR`; an empty object is `{}`. The order of the arms carries the rule: the `ValueObject` arm comes before `Arrayable`, so a value object that implements `Arrayable` is still stored by `jsonSerialize()`; the `Collection` arm walks `all()` instead of `toArray()`, which would turn every `Arrayable` element, a child entity among them, into its own `toArray()`, past the rule and past redaction. Only the `UuidInterface` arm gives the same result as the later `JsonSerializable` arm.
+
+Redaction (placeholder `AuditSerializer::REDACTED`, `[redacted]`, also for null values):
+
+- `Domain\Attributes\Sensitive` on a property: its `old`/`new` in `changes`, in child entities too, and the payload keys `old_<property>` / `new_<property>` of the aggregate's own events (what `updateAggregateRoot($changes, EventClass)` puts there; Stefan, 21.12.2026).
+- `Domain\Contracts\HasSensitiveData::sensitiveKeys()` on an event: those top-level payload keys.
+- Nested payload keys are not redacted. The dispatched event is never touched: only the serialized copy is.
+
+Traps:
+
+- A model on another connection needs the table there; the package writes `$model->getConnection()->table(<table>)` and cannot check it.
+- There is no transaction across connections. A caller's transaction encloses an audited save only on the connection of the model. On another connection the repository's own transaction is the outermost one of the model's connection: aggregate and audit rows are committed and survive the caller's rollback, and the events are dispatched right after that commit, before the caller's transaction ends (`DatabaseTransactionsManager::addCallback()` attaches to the last transaction opened, whatever its connection). A repository that is not audited opens none, so its events attach to the caller's transaction and are dropped with it, while the row stays.
+- The aggregate in memory after a rollback, see the Repository rules.
+- Writes that bypass the repositories (query builder, `Model::save()`) are not audited. Retention and purging are the consumer's.
+
+Tests: `tests/Foundation/Infrastructure/Repositories/{AuditedRepositoryTest,AuditedApiRepositoryTest}.php`, `tests/Foundation/Infrastructure/Audit/**`, `tests/Foundation/LaravelDddServiceProviderTest.php` (bindings, publishing, migration). Fixtures `AuditTest*` in `tests/Fixtures/Domain/{Entities,Events}`, the repositories and mappers next to the others, `tests/Fixtures/Infrastructure/Audit/AuditLogTable` (runs the stub on a connection, reads rows with decoded JSON). The other-connection case uses a second in-memory SQLite connection, not an attached database: a prefixed connection on the shared PDO makes the schema builder create `"<prefix>.audit_log"` as one table name in `main`, and an unprefixed one writes to `main` too, so only a second database tells the connections apart. Before the release the migration and an audited save (create, update, child key, redaction, conflict, `syncDependencies()` failure, caller rollback, delete) ran against MariaDB 11.4.1 and PostgreSQL 18.7 in throwaway containers, and so did the API case of a failing audit write inside the caller's transaction; without the savepoint, PostgreSQL fails it with `25P02`. An `api_connection` entry of its own to the same database kept the API rows through the caller's rollback on both, and two audit tables migrated into one database on both, with names up to 63 characters and names that differ only in a hyphen, in case or in the schema. CI does not repeat that.
 
 ## Read queries and cursor pagination
 
@@ -399,6 +451,7 @@ Tests: `tests/Foundation/Infrastructure/Http/**`, `tests/Foundation/Infrastructu
 | Namespace | Class |
 | --- | --- |
 | `Infrastructure\Exceptions` | `CantSaveModel`, `CantDeleteModel`, `CantDeleteRelatedModel`, `ConcurrencyException`, `ModelWasDeleted` |
+| `Infrastructure\Audit\Exceptions` | `AggregateTypeNotMapped`, `ValueNotAuditable` (both `LogicException`) |
 | `Infrastructure\Mappers\Exceptions` | `NoMapperFoundForEntity` |
 | `Infrastructure\Models\Exceptions` | `EntityClassNotAvailable` |
 | `Infrastructure\Models\Facets\Exceptions` | `FacetNotCountable` |

@@ -289,7 +289,7 @@ describe('syncDependencies() hook', function (): void {
 
         $repository->save(AggregateTestSubject::create('Fresh'));
 
-        // Option A's seam: dependencies are synced first, only then are events published.
+        // Dependencies are synced first, only then are events published.
         expect($repository->log)->toBe(['synced', 'event']);
     });
 

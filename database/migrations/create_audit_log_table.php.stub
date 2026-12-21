@@ -1,0 +1,71 @@
+<?php
+
+declare(strict_types=1);
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * The audit table lives on the connection of the audited aggregate's model.
+     * Auditing a model on another connection? Copy this migration and set
+     * `protected $connection` to that connection.
+     */
+    public function up(): void
+    {
+        Schema::create($this->table(), function (Blueprint $table): void {
+            $table->uuid('id')->primary();
+            $table->uuid('change_set_id');
+            $table->string('aggregate_type');
+            $table->string('aggregate_id');
+            $table->unsignedInteger('aggregate_version')->nullable();
+            $table->string('operation', 16);
+            $table->string('event_name')->nullable();
+            $table->unsignedInteger('event_version')->nullable();
+            $table->json('payload')->nullable();
+            $table->json('changes')->nullable();
+            $table->string('actor_type')->nullable();
+            $table->string('actor_id')->nullable();
+            $table->json('context')->nullable();
+            $table->dateTime('occurred_on', 6);
+            $table->dateTime('recorded_at', 6);
+
+            $table->index(['aggregate_type', 'aggregate_id', 'aggregate_version'], $this->indexName('aggregate'));
+            $table->index('change_set_id', $this->indexName('change_set_id'));
+            $table->index('occurred_on', $this->indexName('occurred_on'));
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists($this->table());
+    }
+
+    /**
+     * The table the package writes to: `audit_log` when none is configured.
+     */
+    private function table(): string
+    {
+        $table = config('laravel-ddd.audit.table');
+
+        return is_string($table) && $table !== '' ? $table : 'audit_log';
+    }
+
+    /**
+     * Named after the table, because PostgreSQL and SQLite want index names
+     * unique beyond the table, and at most 63 characters long (PostgreSQL;
+     * MySQL and MariaDB allow 64). A longer name, or one with anything but
+     * lowercase letters, digits and underscores (a dot would split it), carries
+     * a hash of the table instead: replacing characters could give two tables
+     * the same index name.
+     */
+    private function indexName(string $suffix): string
+    {
+        $table = Schema::getConnection()->getTablePrefix().$this->table();
+        $name = "{$table}_{$suffix}_index";
+
+        return preg_match('/\A[a-z0-9_]{1,63}\z/', $name) === 1 ? $name : 'audit_'.md5($table)."_{$suffix}_index";
+    }
+};

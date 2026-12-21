@@ -803,3 +803,22 @@ describe('toState and entityMapper', function (): void {
             ->toThrow(NoMapperFoundForEntity::class);
     });
 });
+
+describe('auditState()', function (): void {
+    it('gives the identity and the domain state of the promoted properties, without the bookkeeping of the base class', function (): void {
+        $id = EntityTestId::generate();
+        $entity = new EntityTestSubject($id, 'Alpha');
+        $entity->rename('Beta');
+
+        $auditState = $entity->auditState();
+
+        expect($auditState['id'])->toBe($id)
+            ->and($auditState['state'])->toBe(['name' => 'Beta']);
+    });
+
+    it('leaves out a property declared in the class body', function (): void {
+        $entity = new BodyPropertyEntity(EntityTestId::generate());
+
+        expect($entity->auditState()['state'])->toBe([]);
+    });
+});

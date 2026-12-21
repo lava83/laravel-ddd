@@ -164,6 +164,8 @@ Change tracking keys are prefixed: `collectChanges()` returns the diff of one ca
 
 What still cannot be seen is an **in-place mutation handed back as the same instance** — `$entity->members()->push(...)` followed by `syncMembers($entity->members())` compares the collection with itself. Build a new collection instead.
 
+`auditState(): array{id: TId, state: array<string, EntityPropertyValue>}` is public: the identity and `comparableState()->all()` (the promoted properties without the identity and the base-class bookkeeping; a child entity that overrides `comparableState()` changes it too). Raw values, no JSON and no redaction: the audit log (`.claude/infrastructure.md`, "Audit log") serializes and redacts it, and calls it recursively for child entities. The name was checked against the consuming applications before it was added in 1.x; an entity with a method of that name would clash.
+
 `hydrate(Model $model)` pulls `created_at`, `updated_at` and `version` back off the row. The base mapper does **not** call it — it has no `toEntity()` at all, so calling `hydrate()` is the consuming mapper's job by convention. `Repository::syncEntityFromModel()` and `ApiRepository` call it again after a write. `hydrate()` ends clean: it empties `dirty` (including the `old_id`/`new_id` that `idFromPersistence()` records for a new key) and makes the hydrated `updatedAt` the baseline A → B → A returns to. It also sets `isPersisted()` from `$model->exists`: true for a row read from the database, after a save and for `RemoteModel::fromAttributes()`, false for a model built in memory. The base mapper relies on it to tell a new entity from one whose row was deleted after loading (see `.claude/infrastructure.md`, Mappers).
 
 ## Domain Events
@@ -197,6 +199,12 @@ Events are buffered on the aggregate (`recordEvent()`, `uncommittedEvents()`, `h
 
 `recordEvent()` alone is not enough to get an event published — see the dispatch gate in `.claude/infrastructure.md`.
 
+## Audit attributes
+
+- `Attributes\Sensitive` — `#[Attribute(TARGET_PROPERTY | TARGET_PARAMETER)]`, a `final readonly class` without members. On a promoted constructor property PHP applies it to the parameter and the property; the audit log reads it from the properties of the class and its parents. Its values are stored as `[redacted]` in `changes`, in child entities too, and so are the payload keys `old_<property>` / `new_<property>` of the aggregate's events. Only promoted properties are domain state, so on a property declared in the class body it has no effect.
+- `Contracts\HasSensitiveData` — `sensitiveKeys(): list<string>`, opt-in for a domain event: those top-level keys of `eventData()` are stored as `[redacted]`. A separate interface, not a method on the `DomainEvent` contract, which would break every implementer in 1.x.
+- Both depend on nothing; the redaction itself lives in Infrastructure. The dispatched event keeps its full data.
+
 ## Contracts
 
 `Domain/Contracts` holds the interfaces the infrastructure implements:
@@ -204,6 +212,7 @@ Events are buffered on the aggregate (`recordEvent()`, `uncommittedEvents()`, `h
 - `Repository` — `nextId(): Uuid`, `exists()`, `delete()`, `all()`, `count()`. `save()`, `find()` and `findOrFail()` are **not** in the base contract; declare them on the per-aggregate interface.
 - `AggregateRoot` — the event buffer surface.
 - `DomainEvent` — `aggregateId()`, `eventName()`, `occurredOn()`, `eventData()`, `eventVersion()`, `toArray()`.
+- `HasSensitiveData` — see "Audit attributes".
 
 ## Read models
 
@@ -220,7 +229,8 @@ Events are buffered on the aggregate (`recordEvent()`, `uncommittedEvents()`, `h
 
 ```
 Domain/
-├── Contracts/      # Repository, AggregateRoot, DomainEvent interfaces
+├── Attributes/     # Sensitive (audit redaction)
+├── Contracts/      # Repository, AggregateRoot, DomainEvent, HasSensitiveData interfaces
 ├── Entities/       # Entity, Aggregate
 ├── Enums/
 ├── Events/         # DomainEvent base
