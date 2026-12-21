@@ -28,7 +28,9 @@ return [
 
         /*
          * Local connection an audited ApiRepository writes its audit rows on;
-         * null means the default connection.
+         * null means the default connection. Name an entry of its own (it may
+         * point at the same database) if the rows must survive a rollback of a
+         * transaction the caller has open.
          */
         'api_connection' => null,
     ],

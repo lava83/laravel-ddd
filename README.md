@@ -701,7 +701,9 @@ $this->app->bind(AuditContext::class, RequestAuditContext::class);
 
 Deleting a related row through `deleteRelatedEntity()` is an `updated` of the aggregate with the change `{"<relation>": {"old": <related id>, "new": null}}`.
 
-A rollback anywhere leaves no row: your transaction, the repository's own one, an exception in `syncDependencies()`, a `ConcurrencyException`. Note that the aggregate in memory has been written to by then: after a failure past the write it is clean, persisted and carries the new version, although the row was rolled back. Load it again before you retry, as you already must after an exception in `syncDependencies()`.
+A rollback leaves no row, whether it comes from your transaction on the model's connection, an exception in `syncDependencies()` or a `ConcurrencyException`. Note that the aggregate in memory has been written to by then: after a failure past the write it is clean, persisted and carries the new version, although the row was rolled back. Load it again before you retry, as you already must after an exception in `syncDependencies()`.
+
+There is no transaction across connections. Open yours on the connection of the aggregate's model (`DB::connection('…')->transaction(…)`); one on another connection does not enclose the audited save. The repository then commits on its own: the aggregate and its audit rows stay when your transaction rolls back, and the events are dispatched right after the repository's commit, while your transaction is still open. (Without `AuditedRepository` the row stays as well, but the events wait for your transaction and are dropped with it.)
 
 ### Serialization and redaction
 
@@ -727,10 +729,12 @@ An event that carries a sensitive value under another key names it through `Doma
 
 An `ApiRepository` that implements `AuditedRepository` writes the row of each event locally after its command returned, on the connection `laravel-ddd.audit.api_connection` (default: the default connection), with your own actor. There is no transaction around a remote call, so the row is not atomic with it:
 
-- a failing command writes no row for itself and none for the commands after it; the rows of the commands before it stay, because those calls happened;
+- a failing command writes no row for itself and none for the commands after it; the rows of the commands before it stay, because those calls happened, unless a transaction you have open on the audit connection rolls back (see below);
 - after the last response the rows of the save get the aggregate's identity and version from it (until then `aggregate_version` is null);
 - a failing audit write is reported (`report()`) and the save goes on, in a savepoint of its own, so your open transaction survives it, on PostgreSQL too. Throwing would leave the events on the aggregate, and a second `save()` would send the commands again;
 - the rows are built before the first command, so a missing alias or a value that cannot be stored throws before anything is sent.
+
+A transaction you have open on the audit connection takes the rows with it when it rolls back, although the calls happened; an exception from a failing command does that too if it leaves your transaction. If you save API-backed aggregates inside such transactions, give the audit log a connection of its own: a second entry in `config/database.php`, which may point at the same database, named in `laravel-ddd.audit.api_connection`. It has its own session and commits independently of yours.
 
 ### Not covered
 
