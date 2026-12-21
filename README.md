@@ -552,7 +552,7 @@ php artisan vendor:publish --tag=ddd-config
 
 ## What else is in the box
 
-Beyond the slice above, the package provides an `AggregateRoot` contract with domain-event recording: events collected through `updateAggregateRoot($changes, $eventClass)` are dispatched automatically via Laravel's event system once the surrounding transaction commits — deferred with `DB::afterCommit()` — then cleared from the aggregate. With an `Integer` identity assigned on insert, events recorded before the first save (such as a `…Created` event in a `create()` factory) are moved onto the persisted key before they are dispatched. Every aggregate carries a `version` for optimistic locking and raises a `ConcurrencyException` on conflicting writes. You also get a growing catalogue of ready-made value objects — `Uuid`, `Email`, `Phonenumber`, `Money`, `Link`, `Json`, `GeoAddress` and more — plus a fluent Eloquent filtering layer on the base `Model` (see [Filtering](#filtering)), with free-text search and facet counts for read-model lists (see [Search](#search) and [Facets](#facets)), sorting (see [Sorting](#sorting)) and the request side of a list endpoint (see [List requests](#list-requests)).
+Beyond the slice above, the package provides an `AggregateRoot` contract with domain-event recording: events collected through `updateAggregateRoot($changes, $eventClass)` are dispatched automatically via Laravel's event system once the surrounding transaction commits — deferred with `DB::afterCommit()` — then cleared from the aggregate. With an `Integer` identity assigned on insert, events recorded before the first save (such as a `…Created` event in a `create()` factory) are moved onto the persisted key before they are dispatched. Every aggregate carries a `version` for optimistic locking and raises a `ConcurrencyException` on conflicting writes. You also get a growing catalogue of ready-made value objects — `Uuid`, `Email`, `Phonenumber`, `Money`, `Link`, `Json`, `GeoAddress` and more — plus a fluent Eloquent filtering layer on the base `Model` (see [Filtering](#filtering)), with free-text search and facet counts for read-model lists (see [Search](#search) and [Facets](#facets)), sorting (see [Sorting](#sorting)) and the request side of a list endpoint (see [List requests](#list-requests)). Repositories can opt in to an audit log of every domain event and state change, written in the aggregate's own transaction (see [Audit log](#audit-log)).
 
 ## API-backed aggregates
 
@@ -616,6 +616,166 @@ $this->app->singleton(ApiClient::class, fn () => new ApiClient(
 - Only GETs are retried (connection errors and 5xx, `ApiClientConfig::$readAttempts` total attempts). Writes never are — there are no idempotency keys. PUT counts as a write and is never retried either: HTTP calls it idempotent, but the client cannot know whether the API behind it applies it that way.
 - Failures surface as `Infrastructure\Api\Exceptions\ApiException` subclasses (`Unauthorized`, `Forbidden`, `NotFound`, `ValidationFailed`, `Unavailable`); callers never see Laravel's `RequestException`. A 404 in `fetchOne()` becomes a `ModelNotFoundException`.
 - Several APIs: build one `ApiClient` (or a thin subclass to type-hint it) per API.
+
+## Audit log
+
+A repository that implements `Infrastructure\Contracts\AuditedRepository` records every domain event its aggregates raise, together with the state change of the save that carries it, in an audit table. The rows are written in the same transaction as the aggregate: an audit row exists if and only if the change was committed. Repositories that do not implement the interface behave exactly as before: same queries, no transaction of their own, no audit rows.
+
+### Setting it up
+
+Publish the migration and run it on every connection whose models you audit (the table lives on the connection of the aggregate's model):
+
+```bash
+php artisan vendor:publish --tag=ddd-migrations
+php artisan migrate
+```
+
+For a second connection, copy the published migration and set `protected $connection` in the copy. The table name is `laravel-ddd.audit.table` (default `audit_log`).
+
+Map every audited aggregate to a stable alias, as you would with `Relation::morphMap()`. The alias goes into `aggregate_type`, so renaming a class does not orphan its rows. An audited aggregate without an alias throws `AggregateTypeNotMapped` before anything is written:
+
+```php
+use Lava83\LaravelDdd\Infrastructure\Audit\AggregateTypeMap;
+
+// in a service provider's boot()
+AggregateTypeMap::map([
+    'article' => Article::class,
+]);
+```
+
+Opt the repository in:
+
+```php
+use Lava83\LaravelDdd\Infrastructure\Contracts\AuditedRepository;
+
+final class EloquentArticleRepository extends Repository implements ArticleRepository, AuditedRepository
+{
+    // unchanged
+}
+```
+
+The Domain knows no user and no request. Bind `Infrastructure\Contracts\AuditContext` to tell the audit log who made the change and in which context; it is asked once per save or delete, and once per call of the [recorder](#recording-an-event-without-a-save). The package binds a context that returns nothing.
+
+```php
+use Lava83\LaravelDdd\Infrastructure\Audit\AuditActor;
+use Lava83\LaravelDdd\Infrastructure\Contracts\AuditContext;
+
+final class RequestAuditContext implements AuditContext
+{
+    public function actor(): ?AuditActor
+    {
+        $user = auth()->user();
+
+        return $user === null ? null : new AuditActor('user', $user->getAuthIdentifier());
+    }
+
+    public function context(): array
+    {
+        return ['request_id' => request()->header('X-Request-Id'), 'source' => app()->runningInConsole() ? 'console' : 'http'];
+    }
+}
+
+// in a service provider's register()
+$this->app->bind(AuditContext::class, RequestAuditContext::class);
+```
+
+### What a save writes
+
+`saveEntity()`, `deleteEntity()` and `deleteRelatedEntity()` of an audited repository open a transaction on the model's connection (a savepoint when you already have one open), capture the state change, write the aggregate, run `syncDependencies()`, write the audit rows and hand the events to the publisher, which dispatches them after the outermost commit as before. One save is one change set:
+
+- one row per domain event of the save, each carrying the state change of the whole save;
+- without an event, one row with `event_name` null, if the save created the aggregate, changed its state or deleted it; a clean save without events writes nothing.
+
+| column | |
+| --- | --- |
+| `id` | UUIDv7 |
+| `change_set_id` | UUIDv7, the same on every row of one save |
+| `aggregate_type` | the alias from `AggregateTypeMap` |
+| `aggregate_id` | the identity after the save, so an integer key the database assigned |
+| `aggregate_version` | the version after the save; null for `recorded` |
+| `operation` | `created`, `updated`, `deleted`, `command` for an API-backed save, or `recorded` for an [event without a save](#recording-an-event-without-a-save) |
+| `event_name`, `event_version` | null without an event |
+| `payload` | the event data as JSON |
+| `changes` | `{"<property>": {"old": …, "new": …}}`; for `created` every property with `old` null; null for `deleted`, `recorded` and for an event that changed nothing |
+| `actor_type`, `actor_id`, `context` | from the `AuditContext` |
+| `occurred_on` | from the event, else the time of the save |
+| `recorded_at` | the time of the write |
+
+Deleting a related row through `deleteRelatedEntity()` is an `updated` of the aggregate with the change `{"<relation>": {"old": <related id>, "new": null}}`.
+
+A rollback leaves no row, whether it comes from your transaction on the model's connection, an exception in `syncDependencies()` or a `ConcurrencyException`. Note that the aggregate in memory has been written to by then: after a failure past the write it is clean, persisted and carries the new version, although the row was rolled back. Load it again before you retry, as you already must after an exception in `syncDependencies()`.
+
+There is no transaction across connections. Open yours on the connection of the aggregate's model (`DB::connection('…')->transaction(…)`); one on another connection does not enclose the audited save. The repository then commits on its own: the aggregate and its audit rows stay when your transaction rolls back, and the events are dispatched right after the repository's commit, while your transaction is still open. (Without `AuditedRepository` the row stays as well, but the events wait for your transaction and are dropped with it.)
+
+### Serialization and redaction
+
+Payload, changes and context are stored by one rule: scalars and null as they are; an identity as its `value()`; any other value object as its `jsonSerialize()`; a child entity as `{"id": …, "state": {…}}` (its `auditState()`, recursively); a backed enum as its value; a date in ATOM format; arrays, collections, `Arrayable` and `JsonSerializable` element by element. Anything else (a pure enum, a plain object) throws `ValueNotAuditable`: nothing is silently stored as `{}`. A state value that cannot be stored throws before the aggregate is written. A child entity that gets its key during the save (in `syncDependencies()`) is stored with that key.
+
+Mark properties whose values must not be stored with `#[Sensitive]`. Their old and new values are stored as `[redacted]`, in child entities too, and so are the `old_<property>` / `new_<property>` keys of the payload of an event `updateAggregateRoot($changes, EventClass::class)` built from the diff:
+
+```php
+use Lava83\LaravelDdd\Domain\Attributes\Sensitive;
+
+public function __construct(
+    protected readonly AccountId $id,
+    #[Sensitive]
+    protected string $iban,
+) {
+    parent::__construct();
+}
+```
+
+An event that carries a sensitive value under another key names it through `Domain\Contracts\HasSensitiveData::sensitiveKeys()`. Only top-level payload keys are redacted. The event your listeners receive keeps its full data either way.
+
+### API-backed repositories
+
+An `ApiRepository` that implements `AuditedRepository` writes the row of each event locally after its command returned, on the connection `laravel-ddd.audit.api_connection` (default: the default connection), with your own actor. There is no transaction around a remote call, so the row is not atomic with it:
+
+- a failing command writes no row for itself and none for the commands after it; the rows of the commands before it stay, because those calls happened, unless a transaction you have open on the audit connection rolls back (see below);
+- after the last response the rows of the save get the aggregate's identity and version from it (until then `aggregate_version` is null);
+- a failing audit write is reported (`report()`) and the save goes on, in a savepoint of its own, so your open transaction survives it, on PostgreSQL too. Throwing would leave the events on the aggregate, and a second `save()` would send the commands again;
+- the rows are built before the first command, so a missing alias or a value that cannot be stored throws before anything is sent.
+
+A transaction you have open on the audit connection takes the rows with it when it rolls back, although the calls happened; an exception from a failing command does that too if it leaves your transaction. If you save API-backed aggregates inside such transactions, give the audit log a connection of its own: a second entry in `config/database.php`, which may point at the same database, named in `laravel-ddd.audit.api_connection`. It has its own session and commits independently of yours.
+
+### Recording an event without a save
+
+Some facts belong to an aggregate but are no save of it, such as a login. `Infrastructure\Audit\AuditRecorder` writes the audit row for such an event without loading or saving the aggregate:
+
+```php
+use Lava83\LaravelDdd\Infrastructure\Audit\AuditRecorder;
+
+final readonly class RecordLogin
+{
+    public function __construct(private AuditRecorder $recorder) {}
+
+    public function handle(Login $login): void
+    {
+        // A login must not fail because of the audit log, so the event is built inside rescue() too.
+        rescue(fn () => $this->recorder->record(
+            User::class,
+            new UserLoggedIn(UserId::fromValue($login->user->getAuthIdentifier()), ['guard' => $login->guard]),
+        ));
+    }
+}
+```
+
+The first argument is the class of the aggregate, not an alias and not a model. It must extend `Domain\Entities\Aggregate` (otherwise `NotAnAggregate`) and be in the `AggregateTypeMap` (otherwise `AggregateTypeNotMapped`). The identity comes from the event's `aggregateId()`. Further events of the same call (`record(User::class, $first, $second)`) share its change set.
+
+The row has the operation `recorded`, and `aggregate_version` and `changes` are null. Everything else, including actor, context, serialization and redaction, is as for a save. Further operations may follow in a minor release, so give a `match` over `AuditOperation` a default arm.
+
+- **Connection:** the default one, or the one you name: `$recorder->onConnection('audit')->record(…)`. It returns a new recorder and leaves the original as it was. The audit table must exist there.
+- **Transaction:** the rows are rolled back with a transaction you have open on that connection; without one they are committed at once.
+- **Failure:** a faulty event throws before any row is inserted, and a failing write throws too. The recorder does not call `report()` itself. Everything it does, asking your `AuditContext` included, runs in a savepoint of its own, so with `rescue()` around the call, as above, your open transaction goes on, on PostgreSQL too. The savepoint is on the connection of the recorder: a query of your `AuditContext` that fails on another connection is not covered by it.
+- **No dispatch:** the recorder only writes the rows. Dispatch the event yourself if listeners should see it.
+
+Do not record an event that an audited repository already saves: it would be in the log twice.
+
+Reads can be recorded the same way, with an event such as `PatientFileViewed`. The package does not do it for you. Reads can be many: the volume of the table, its retention and its purging are yours to plan.
+
+### Not covered
+
+Relaying events from the table (an outbox worker), a read side for it, retention and purging of rows, logging reads on its own, facts without a known aggregate (a failed login for an unknown address), and writes that bypass the repositories (query builder, `Model::save()`). Those stay with your application.
 
 ## Cursor pagination for read models
 

@@ -2,18 +2,16 @@
 
 Guidance for Claude Code working in `lava83/laravel-ddd`.
 
-## Your role: sparring partner, not implementer
+## Your role
 
-You do **not** write production code in this repo. You support through:
+Sparring partner by default. You support through:
 
 - Architecture and API-design discussion (layering, extensibility of the base building blocks)
 - Code review and pattern assessment — DDD correctness first, code quality second
 - Debugging and error analysis
 - Conceptual clarification (Entity, Aggregate, Value Object, Repository, Mapper, Domain Event, Optimistic Locking)
 
-**You may write:** stubs, class skeletons, trivial base-class extensions, test scaffolding, config snippets, docs.
-
-**You may not write:** complete feature implementations, unsolicited refactorings, changes across multiple layers at once.
+**Build what was asked.** An issue or task Stefan names is implemented in full, including its tests and docs — the `ready-for-review` flow is that case. Nothing beyond it: no features nobody asked for, no unsolicited refactorings, no changes in layers the task does not need. Tests may always be written in full, also outside an issue. The other rules (no commits or pushes unless asked) still apply.
 
 Rules of engagement:
 

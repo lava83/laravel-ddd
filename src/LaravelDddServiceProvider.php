@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace Lava83\LaravelDdd;
 
 use Illuminate\Contracts\Foundation\Application;
+use Lava83\LaravelDdd\Infrastructure\Audit\AggregateTypeMap;
+use Lava83\LaravelDdd\Infrastructure\Audit\NullAuditContext;
+use Lava83\LaravelDdd\Infrastructure\Contracts\AuditContext;
 use Lava83\LaravelDdd\Infrastructure\Contracts\EntityMapperResolverContract;
 use Lava83\LaravelDdd\Infrastructure\Contracts\PolymorphicReferenceResolver;
 use Lava83\LaravelDdd\Infrastructure\Mappers\EntityMapperResolver;
@@ -31,6 +34,7 @@ class LaravelDddServiceProvider extends PackageServiceProvider
          */
         $package->name('laravel-ddd')
             ->hasConfigFile('laravel-ddd')
+            ->hasMigration('create_audit_log_table')
             ->hasConsoleCommands(
                 Commands\MakeAggregateCommand::class,
             );
@@ -51,5 +55,8 @@ class LaravelDddServiceProvider extends PackageServiceProvider
             EntityMapperResolverContract::class,
             EntityMapperResolver::class,
         );
+        $this->app->singleton(AggregateTypeMap::class);
+        // Not a singleton: the actor and context of a change are per request or job.
+        $this->app->bindIf(AuditContext::class, NullAuditContext::class);
     }
 }

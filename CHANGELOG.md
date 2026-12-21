@@ -2,6 +2,48 @@
 
 All notable changes to `laravel-ddd` will be documented in this file.
 
+## v1.9.0 - 2026-12-21
+
+This release adds an opt-in audit log: every domain event an aggregate raises is recorded together with the state change of the save that carries it, in the same transaction, and a recorder writes the same kind of row for a fact that is no save, such as a login. Repositories that do not opt in are unchanged.
+
+### Added
+
+- **Audit log of domain events and state changes (#79).** A repository that implements the marker interface `Infrastructure\Contracts\AuditedRepository` writes audit rows in the transaction of the aggregate. A row exists if and only if the change was committed.
+  - `saveEntity()`, `deleteEntity()` and `deleteRelatedEntity()` write one row per domain event, each with the state change of the whole save. Without an event they write one row if the save created the aggregate, changed its state or deleted it. All rows of one save share a `change_set_id`.
+  - `Infrastructure\Audit\AggregateTypeMap::map()` gives each audited aggregate class a stable alias for `aggregate_type`, as `Relation::morphMap()` does. An aggregate without one throws `AggregateTypeNotMapped` before anything is written.
+  - `Infrastructure\Contracts\AuditContext` supplies the actor (`AuditActor`) and the request context. The package binds a context that returns nothing.
+  - The migration is publishable under the tag `ddd-migrations`. The table lives on the connection of the aggregate's model.
+  
+- **Audit log for API-backed repositories (#79).** An `ApiRepository` that implements `AuditedRepository` writes the row of each event locally after its command returned, on the connection `laravel-ddd.audit.api_connection`. There is no transaction around a remote call: a failing audit write is reported and the save goes on.
+- **Recording an event without a save (#81).** `Infrastructure\Audit\AuditRecorder::record($aggregateClass, $event, ...$further)` writes one row per event without loading or saving the aggregate. `onConnection($name)` returns a recorder for another connection.
+  - The rows have the operation `recorded`, and `aggregate_version` and `changes` are null. Alias, actor, context, serialization and redaction are those of a save.
+  - The class must extend `Domain\Entities\Aggregate`; anything else throws `NotAnAggregate`.
+  - It runs in a transaction of its own, a savepoint inside the caller's on that connection. A failing write throws; wrapped in `rescue()`, the caller's transaction goes on, on PostgreSQL too.
+  - It dispatches nothing.
+  
+- **Redaction (#79).** Values of a property marked `#[Sensitive]` are stored as `[redacted]`, in child entities too, and so are the payload keys an event names through `Domain\Contracts\HasSensitiveData::sensitiveKeys()`. The event the listeners receive keeps its full data.
+- `Entity::auditState()` (new) returns the identity and the domain state of an entity, raw.
+- The config keys `laravel-ddd.audit.table` (default `audit_log`) and `laravel-ddd.audit.api_connection` (default: the default connection).
+
+### Limits
+
+- A value the serialization rule does not know, such as a pure enum or a plain object, throws `ValueNotAuditable` instead of being stored as `{}`.
+- Only top-level payload keys are redacted.
+- There is no transaction across connections. A transaction of the caller on another connection than the model's does not enclose the audited save.
+- A transaction the caller has open on the audit connection takes the rows of an API-backed save with it when it rolls back, although the calls happened. A connection entry of its own for `api_connection` keeps them.
+- An event that an audited repository saves must not be recorded with `AuditRecorder` as well, or it is in the log twice.
+- Writes that bypass the repositories are not audited. Relaying events from the table, a read side, retention and purging stay with the application.
+- `AuditOperation` may get further cases in a minor release, so a `match` over it needs a default arm.
+
+### Upgrade notes
+
+- No action required. A repository that does not implement `AuditedRepository` issues the same queries as before and opens no transaction of its own.
+- To use the audit log, publish and run the migration on every connection whose models are audited, or on which the recorder writes, and map the aggregates.
+- An entity that already defines its own `auditState()` conflicts with the new method and has to rename it.
+- No new dependency.
+
+**Full Changelog**: https://github.com/lava83/laravel-ddd/compare/v1.8.0...v1.9.0
+
 ## v1.8.0 - 2026-12-10
 
 This release adds two building blocks for list endpoints: a search token can match an integer column exactly, and a relation sort over a large list can be paged through a join that the related table's index drives. Lists that use neither are unchanged.
@@ -9,6 +51,7 @@ This release adds two building blocks for list endpoints: a search token can mat
 ### Added
 
 - **Exact match per search token (#75).** `TokenSearchFilterMethod::exactIntegerColumns()` (new, default `[]`) names the integer columns a token matches by `=` instead of `LIKE`, e.g. an id pasted into the search box. The comparison joins the OR group of that token, next to the `LIKE` columns, and every token must still match.
+  
   - Only a token of ASCII digits within PHP's integer range is compared, and it is bound as an integer. `12abc`, `-12`, `+12`, `1.0`, `1e3` and a digit string beyond `PHP_INT_MAX` add no comparison; the `LIKE` columns still apply to them.
   - The filter decides that, never the database: MySQL and MariaDB compare a number column with the string `'12abc'` numerically and would match 12.
   - Leading zeros do not count: `007` is 7.
@@ -16,6 +59,7 @@ This release adds two building blocks for list endpoints: a search token can mat
   - A token that no column can match, e.g. a word in a filter that only has exact columns, matches no row.
   
 - **Relation sort through a join (#75).** `AcceptsSort::joinedRelationSortableFields()` (new, default `[]`) names the relation fields that page the list through a join when the list is sorted by them first. The database then reads the related table in the order of its index and stops when the page is full, where the subquery makes it evaluate and sort every row of the list.
+  
   - Supported are `BelongsTo` and `HasOne`, on the list's connection or on another one of the same server. A `HasOne` that matches several rows joins the one with the smallest value, once.
   - The order and the cursors are those of the subquery: NULL is the greatest value, ties are broken by the other fields and the key. A cursor of one form works with the other, and cursors issued before stay valid.
   - The related rows are a derived table with columns named after the package, so unqualified columns in filters and scopes of the list stay unambiguous, and the list selects its own columns. On MySQL and MariaDB the list is joined with `STRAIGHT_JOIN`.
@@ -24,7 +68,9 @@ This release adds two building blocks for list endpoints: a search token can mat
   - Measured on MariaDB 11.4 with 1.1 million list rows, 50 per page: a `BelongsTo` sort over all rows takes 2 to 10 ms instead of 2.3 to 3.6 s, a constrained `HasOne` sort 4 to 10 ms instead of 3.2 to 5.3 s.
   
 - `Sort::fromArray()` takes the optional `$joined`. `SortField` takes an optional `$joined` and has `isJoined()` and `withoutJoin()`.
+  
 - `RelationNotSortable` is also thrown when the sort is built with a joined field that is not a relation field. `AcceptsSort` builds the sort on every request, so a wrong name fails on the first one.
+  
 
 ### Internal
 
