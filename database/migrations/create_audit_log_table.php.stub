@@ -32,9 +32,9 @@ return new class extends Migration
             $table->dateTime('occurred_on', 6);
             $table->dateTime('recorded_at', 6);
 
-            $table->index(['aggregate_type', 'aggregate_id', 'aggregate_version']);
-            $table->index('change_set_id');
-            $table->index('occurred_on');
+            $table->index(['aggregate_type', 'aggregate_id', 'aggregate_version'], $this->indexName('aggregate'));
+            $table->index('change_set_id', $this->indexName('change_set_id'));
+            $table->index('occurred_on', $this->indexName('occurred_on'));
         });
     }
 
@@ -43,8 +43,26 @@ return new class extends Migration
         Schema::dropIfExists($this->table());
     }
 
+    /**
+     * The table the package writes to: `audit_log` when none is configured.
+     */
     private function table(): string
     {
-        return config('laravel-ddd.audit.table', 'audit_log');
+        $table = config('laravel-ddd.audit.table');
+
+        return is_string($table) && $table !== '' ? $table : 'audit_log';
+    }
+
+    /**
+     * Named after the table, because PostgreSQL and SQLite want index names
+     * unique beyond the table, and at most 63 characters long (PostgreSQL;
+     * MySQL and MariaDB allow 64): a longer name carries a hash of the table.
+     */
+    private function indexName(string $suffix): string
+    {
+        $table = Schema::getConnection()->getTablePrefix().$this->table();
+        $name = str_replace(['-', '.'], '_', strtolower("{$table}_{$suffix}_index"));
+
+        return strlen($name) <= 63 ? $name : 'audit_'.md5($table)."_{$suffix}_index";
     }
 };
