@@ -305,6 +305,22 @@ abstract class Entity implements Stringable
         ];
     }
 
+    /**
+     * The entity as the audit log stores it: its identity and its domain state
+     * (the promoted properties, as comparableState() gives them).
+     *
+     * @return array{id: TId, state: array<string, EntityPropertyValue>}
+     *
+     * @throws ReflectionException
+     */
+    public function auditState(): array
+    {
+        return [
+            'id' => $this->id(),
+            'state' => $this->comparableState()->all(),
+        ];
+    }
+
     public function isDirty(): bool
     {
         // Not isNotEmpty(): Laravel declares that it asserts first() to be a value, and as a value may be NULL, PHPStan reads the call as always true.
