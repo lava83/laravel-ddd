@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\ServiceProvider;
 use Lava83\LaravelDdd\Infrastructure\Audit\AggregateTypeMap;
@@ -42,6 +43,14 @@ describe('audit bindings', function (): void {
     });
 });
 
+/**
+ * @return list<string> the names of the table's indexes, without the primary key
+ */
+function auditIndexNames(string $table): array
+{
+    return collect(Schema::getIndexes($table))->where('primary', false)->pluck('name')->values()->all();
+}
+
 describe('audit log migration', function (): void {
     it('is publishable under the tag ddd-migrations', function (): void {
         $paths = ServiceProvider::pathsToPublish(LaravelDddServiceProvider::class, 'ddd-migrations');
@@ -77,5 +86,45 @@ describe('audit log migration', function (): void {
 
         expect(Schema::hasTable('domain_audit'))->toBeTrue()
             ->and(Schema::hasTable('audit_log'))->toBeFalse();
+    });
+
+    it('gives every index a name that fits the identifier limit of each database', function (string $table, array $names): void {
+        config()->set('laravel-ddd.audit.table', $table);
+
+        AuditLogTable::create();
+
+        expect(max(array_map(strlen(...), auditIndexNames($table))))->toBeLessThanOrEqual(63)
+            ->and(auditIndexNames($table))->toEqualCanonicalizing($names);
+    })->with([
+        'default' => ['audit_log', ['audit_log_aggregate_index', 'audit_log_change_set_id_index', 'audit_log_occurred_on_index']],
+        'longer table name' => ['domain_audit_log', ['domain_audit_log_aggregate_index', 'domain_audit_log_change_set_id_index', 'domain_audit_log_occurred_on_index']],
+        'table name as long as PostgreSQL allows' => fn (): array => [
+            $table = str_repeat('a', 63),
+            ['audit_'.md5($table).'_aggregate_index', 'audit_'.md5($table).'_change_set_id_index', 'audit_'.md5($table).'_occurred_on_index'],
+        ],
+    ]);
+
+    it('creates two audit tables in one database', function (string $first, string $second): void {
+        foreach ([$first, $second] as $table) {
+            config()->set('laravel-ddd.audit.table', $table);
+            AuditLogTable::create();
+        }
+
+        expect(auditIndexNames($first))->toHaveCount(3)
+            ->and(auditIndexNames($second))->toHaveCount(3);
+    })->with([
+        'short names' => ['audit_log', 'domain_audit_log'],
+        'long names with the same beginning' => [str_repeat('a', 60).'_1', str_repeat('a', 60).'_2'],
+    ]);
+
+    it('creates an audit table per table prefix in one database', function (): void {
+        AuditLogTable::create();
+        DB::connection()->setTablePrefix('tenant_');
+
+        AuditLogTable::create();
+
+        expect(auditIndexNames('audit_log'))->toEqualCanonicalizing([
+            'tenant_audit_log_aggregate_index', 'tenant_audit_log_change_set_id_index', 'tenant_audit_log_occurred_on_index',
+        ]);
     });
 });

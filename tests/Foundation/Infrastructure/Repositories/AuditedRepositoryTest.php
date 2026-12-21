@@ -571,6 +571,29 @@ describe('connections', function (): void {
     });
 });
 
+describe('the configured audit table', function (): void {
+    it('is the one the migration creates, an audited save writes to and the rollback of the migration drops', function (?string $configured, string $expected): void {
+        AuditLogTable::migration()->down();
+        $before = Schema::getTableListing(schemaQualified: false);
+        config()->set('laravel-ddd.audit.table', $configured);
+
+        AuditLogTable::create();
+        $created = array_values(array_diff(Schema::getTableListing(schemaQualified: false), $before));
+        auditedAccounts()->save(AuditTestAccount::open('Alpha', 's3cret'));
+
+        expect($created)->toBe([$expected])
+            ->and(DB::table($expected)->pluck('event_name')->all())->toBe(['test.audit.account.opened']);
+
+        AuditLogTable::migration()->down();
+
+        expect(Schema::getTableListing(schemaQualified: false))->toBe($before);
+    })->with([
+        'a longer name' => ['domain_audit_log', 'domain_audit_log'],
+        'null' => [null, 'audit_log'],
+        'empty' => ['', 'audit_log'],
+    ]);
+});
+
 describe('a repository that is not audited', function (): void {
     it('issues the same queries as before and opens no transaction', function (): void {
         $begun = 0;
