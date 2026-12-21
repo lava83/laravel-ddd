@@ -8,6 +8,11 @@ use Illuminate\Contracts\Container\BindingResolutionException;
 use Illuminate\Contracts\Container\CircularDependencyException;
 use Illuminate\Support\Collection;
 use Lava83\LaravelDdd\Domain\Entities\Aggregate;
+use Lava83\LaravelDdd\Infrastructure\Audit\AuditLog;
+use Lava83\LaravelDdd\Infrastructure\Audit\Enums\AuditOperation;
+use Lava83\LaravelDdd\Infrastructure\Audit\Exceptions\AggregateTypeNotMapped;
+use Lava83\LaravelDdd\Infrastructure\Audit\Exceptions\ValueNotAuditable;
+use Lava83\LaravelDdd\Infrastructure\Contracts\AuditedRepository;
 use Lava83\LaravelDdd\Infrastructure\Contracts\EntityMapper;
 use Lava83\LaravelDdd\Infrastructure\Contracts\EntityMapperResolverContract;
 use Lava83\LaravelDdd\Infrastructure\Exceptions\CantDeleteModel;
@@ -58,17 +63,29 @@ abstract class Repository
      * @throws BindingResolutionException
      * @throws EntityClassNotAvailable
      * @throws ReflectionException
+     * @throws AggregateTypeNotMapped
+     * @throws ValueNotAuditable
      */
     protected function saveEntity(Aggregate $aggregate): Model
     {
         $model = $this->makeModel($aggregate);
 
-        if ($aggregate->isDirty() || $model->exists === false) {
-            $this->persistDirtyEntity($aggregate, $model);
+        if (! $this instanceof AuditedRepository) {
+            $this->writeEntity($aggregate, $model);
+            $this->dispatchUncommittedEvents($aggregate);
+
+            return $model;
         }
 
-        $this->syncDependencies($aggregate, $model);
-        $this->dispatchUncommittedEvents($aggregate);
+        $model->getConnection()->transaction(function () use ($aggregate, $model): void {
+            $operation = $model->exists ? AuditOperation::Updated : AuditOperation::Created;
+            $changeSet = app(AuditLog::class)->changeSet($aggregate, $model->getConnection(), $operation);
+
+            $this->writeEntity($aggregate, $model);
+
+            $changeSet->insert($changeSet->rows($aggregate, $operation, $aggregate->uncommittedEvents(), $aggregate->version()));
+            $this->dispatchUncommittedEvents($aggregate);
+        });
 
         return $model;
     }
@@ -79,16 +96,28 @@ abstract class Repository
      * @throws CircularDependencyException
      * @throws BindingResolutionException
      * @throws EntityClassNotAvailable
+     * @throws AggregateTypeNotMapped
+     * @throws ValueNotAuditable
      */
     protected function deleteEntity(Aggregate $aggregate): void
     {
         $model = $this->makeModel($aggregate);
 
-        if (! $model->delete()) {
-            throw new CantDeleteModel('Failed to delete entity');
+        if (! $this instanceof AuditedRepository) {
+            $this->deleteModel($model);
+            $this->dispatchUncommittedEvents($aggregate);
+
+            return;
         }
 
-        $this->dispatchUncommittedEvents($aggregate);
+        $model->getConnection()->transaction(function () use ($aggregate, $model): void {
+            $changeSet = app(AuditLog::class)->changeSet($aggregate, $model->getConnection(), AuditOperation::Deleted);
+
+            $this->deleteModel($model);
+
+            $changeSet->insert($changeSet->rows($aggregate, AuditOperation::Deleted, $aggregate->uncommittedEvents(), $aggregate->version()));
+            $this->dispatchUncommittedEvents($aggregate);
+        });
     }
 
     /**
@@ -109,24 +138,34 @@ abstract class Repository
      * @throws CircularDependencyException
      * @throws BindingResolutionException
      * @throws EntityClassNotAvailable
+     * @throws AggregateTypeNotMapped
+     * @throws ValueNotAuditable
      */
     protected function deleteRelatedEntity(Aggregate $aggregate, string $relation, int|string $relatedId): void
     {
         $model = $this->makeModel($aggregate);
 
-        $related = $model->$relation()->find($relatedId);
+        if (! $this instanceof AuditedRepository) {
+            $this->deleteRelatedModel($model, $relation, $relatedId);
+            $this->dispatchUncommittedEvents($aggregate);
 
-        if (
-            $related instanceof Model === false
-        ) {
-            throw new CantDeleteRelatedModel(sprintf('Relation %s is not a valid Eloquent relation', $relation));
+            return;
         }
 
-        if (! $related->delete()) {
-            throw new CantDeleteRelatedModel('Failed to delete related entity via relation '.$relation);
-        }
+        $model->getConnection()->transaction(function () use ($aggregate, $model, $relation, $relatedId): void {
+            // The aggregate stays; it loses one related row, which is its state change.
+            $changeSet = app(AuditLog::class)->changeSet(
+                $aggregate,
+                $model->getConnection(),
+                AuditOperation::Updated,
+                [$relation => ['old' => $relatedId, 'new' => null]],
+            );
 
-        $this->dispatchUncommittedEvents($aggregate);
+            $this->deleteRelatedModel($model, $relation, $relatedId);
+
+            $changeSet->insert($changeSet->rows($aggregate, AuditOperation::Updated, $aggregate->uncommittedEvents(), $aggregate->version()));
+            $this->dispatchUncommittedEvents($aggregate);
+        });
     }
 
     /**
@@ -215,4 +254,49 @@ abstract class Repository
      * @param  TModel  $model
      */
     protected function syncDependencies(Aggregate $aggregate, Model $model): void {}
+
+    /**
+     * Persists the aggregate if it is dirty or new, then runs syncDependencies().
+     *
+     * @param  TAggregate  $aggregate
+     * @param  TModel  $model
+     *
+     * @throws ReflectionException
+     */
+    private function writeEntity(Aggregate $aggregate, Model $model): void
+    {
+        if ($aggregate->isDirty() || $model->exists === false) {
+            $this->persistDirtyEntity($aggregate, $model);
+        }
+
+        $this->syncDependencies($aggregate, $model);
+    }
+
+    /**
+     * @param  TModel  $model
+     */
+    private function deleteModel(Model $model): void
+    {
+        if (! $model->delete()) {
+            throw new CantDeleteModel('Failed to delete entity');
+        }
+    }
+
+    /**
+     * @param  TModel  $model
+     */
+    private function deleteRelatedModel(Model $model, string $relation, int|string $relatedId): void
+    {
+        $related = $model->$relation()->find($relatedId);
+
+        if (
+            $related instanceof Model === false
+        ) {
+            throw new CantDeleteRelatedModel(sprintf('Relation %s is not a valid Eloquent relation', $relation));
+        }
+
+        if (! $related->delete()) {
+            throw new CantDeleteRelatedModel('Failed to delete related entity via relation '.$relation);
+        }
+    }
 }
