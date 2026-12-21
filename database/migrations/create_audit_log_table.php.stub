@@ -56,13 +56,16 @@ return new class extends Migration
     /**
      * Named after the table, because PostgreSQL and SQLite want index names
      * unique beyond the table, and at most 63 characters long (PostgreSQL;
-     * MySQL and MariaDB allow 64): a longer name carries a hash of the table.
+     * MySQL and MariaDB allow 64). A longer name, or one with anything but
+     * lowercase letters, digits and underscores (a dot would split it), carries
+     * a hash of the table instead: replacing characters could give two tables
+     * the same index name.
      */
     private function indexName(string $suffix): string
     {
         $table = Schema::getConnection()->getTablePrefix().$this->table();
-        $name = str_replace(['-', '.'], '_', strtolower("{$table}_{$suffix}_index"));
+        $name = "{$table}_{$suffix}_index";
 
-        return strlen($name) <= 63 ? $name : 'audit_'.md5($table)."_{$suffix}_index";
+        return preg_match('/\A[a-z0-9_]{1,63}\z/', $name) === 1 ? $name : 'audit_'.md5($table)."_{$suffix}_index";
     }
 };
