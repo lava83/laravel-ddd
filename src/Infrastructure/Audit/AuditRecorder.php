@@ -38,11 +38,12 @@ final readonly class AuditRecorder
     /**
      * Writes one row per event; the events of one call are one change set.
      *
-     * The rows are built first, so a faulty event leaves nothing written. They
-     * are inserted in a transaction of their own: a savepoint when the caller
+     * Everything runs in a transaction of its own: a savepoint when the caller
      * has one open on the connection, so the rows are rolled back with the
      * caller, and a caller that must not fail because of the audit log can wrap
-     * the call in rescue() and still commit its own writes.
+     * the call in rescue() and still commit its own writes. That includes the
+     * AuditContext, which may query the same connection. All rows are built
+     * before the first is inserted, so a faulty event leaves nothing written.
      *
      * @param  class-string<Aggregate<*, *>>  $aggregateClass
      * @param  DomainEvent<Id>  $event
@@ -66,11 +67,12 @@ final readonly class AuditRecorder
 
         $connection = DB::connection($this->connection);
 
-        // Resolved on each call: it holds the AuditContext, which is bound per
-        // request or job, while a recorder may live longer than that.
-        $changeSet = app(AuditLog::class)->changeSetForRecording($aggregateClass, $connection);
-        $rows = $changeSet->recordedRows(new Collection([$event, ...$further]));
+        $connection->transaction(function () use ($aggregateClass, $connection, $event, $further): void {
+            // Resolved on each call: it holds the AuditContext, which is bound per
+            // request or job, while a recorder may live longer than that.
+            $changeSet = app(AuditLog::class)->changeSetForRecording($aggregateClass, $connection);
 
-        $connection->transaction(fn () => $changeSet->insert($rows));
+            $changeSet->insert($changeSet->recordedRows(new Collection([$event, ...$further])));
+        });
     }
 }
