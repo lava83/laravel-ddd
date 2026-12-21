@@ -51,6 +51,17 @@ function auditIndexNames(string $table): array
     return collect(Schema::getIndexes($table))->where('primary', false)->pluck('name')->values()->all();
 }
 
+/**
+ * @return list<string> the index names of a table whose own name cannot be used in them
+ */
+function hashedAuditIndexNames(string $table): array
+{
+    return array_map(
+        fn (string $suffix): string => 'audit_'.md5($table)."_{$suffix}_index",
+        ['aggregate', 'change_set_id', 'occurred_on'],
+    );
+}
+
 describe('audit log migration', function (): void {
     it('is publishable under the tag ddd-migrations', function (): void {
         $paths = ServiceProvider::pathsToPublish(LaravelDddServiceProvider::class, 'ddd-migrations');
@@ -88,7 +99,7 @@ describe('audit log migration', function (): void {
             ->and(Schema::hasTable('audit_log'))->toBeFalse();
     });
 
-    it('gives every index a name that fits the identifier limit of each database', function (string $table, array $names): void {
+    it('gives every index a name that fits the identifier limit of each database and no other table shares', function (string $table, array $names): void {
         config()->set('laravel-ddd.audit.table', $table);
 
         AuditLogTable::create();
@@ -98,10 +109,10 @@ describe('audit log migration', function (): void {
     })->with([
         'default' => ['audit_log', ['audit_log_aggregate_index', 'audit_log_change_set_id_index', 'audit_log_occurred_on_index']],
         'longer table name' => ['domain_audit_log', ['domain_audit_log_aggregate_index', 'domain_audit_log_change_set_id_index', 'domain_audit_log_occurred_on_index']],
-        'table name as long as PostgreSQL allows' => fn (): array => [
-            $table = str_repeat('a', 63),
-            ['audit_'.md5($table).'_aggregate_index', 'audit_'.md5($table).'_change_set_id_index', 'audit_'.md5($table).'_occurred_on_index'],
-        ],
+        'table name as long as PostgreSQL allows' => fn (): array => [str_repeat('a', 63), hashedAuditIndexNames(str_repeat('a', 63))],
+        'table name with a hyphen' => fn (): array => ['tenant-a_audit_log', hashedAuditIndexNames('tenant-a_audit_log')],
+        // SQLite cannot hold Audit_Log next to audit_log, PostgreSQL can.
+        'table name with capitals' => fn (): array => ['Audit_Log', hashedAuditIndexNames('Audit_Log')],
     ]);
 
     it('creates two audit tables in one database', function (string $first, string $second): void {
@@ -111,9 +122,11 @@ describe('audit log migration', function (): void {
         }
 
         expect(auditIndexNames($first))->toHaveCount(3)
-            ->and(auditIndexNames($second))->toHaveCount(3);
+            ->and(auditIndexNames($second))->toHaveCount(3)
+            ->and(array_intersect(auditIndexNames($first), auditIndexNames($second)))->toBe([]);
     })->with([
         'short names' => ['audit_log', 'domain_audit_log'],
+        'hyphen and underscore' => ['tenant-a_audit_log', 'tenant_a_audit_log'],
         'long names with the same beginning' => [str_repeat('a', 60).'_1', str_repeat('a', 60).'_2'],
     ]);
 
