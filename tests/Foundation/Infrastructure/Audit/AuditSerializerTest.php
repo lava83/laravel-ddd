@@ -173,7 +173,7 @@ describe('AuditSerializer::payload()', function (): void {
         $account = new AuditTestAccount(EntityTestId::generate(), 'Alpha', 'old-secret');
         $event = new AuditTestAccountRenamed($account->id(), ['old_secret' => 'old-secret', 'new_secret' => 'new-secret', 'old_name' => 'A', 'new_name' => 'B']);
 
-        expect((new AuditSerializer)->payload($event, $account))->toBe([
+        expect((new AuditSerializer)->payload($event, $account::class))->toBe([
             'old_secret' => '[redacted]',
             'new_secret' => '[redacted]',
             'old_name' => 'A',
@@ -186,6 +186,6 @@ describe('AuditSerializer::payload()', function (): void {
         $account = new AuditTestAccount(EntityTestId::generate(), 'Alpha', 's3cret');
         $event = new AuditTestSecretRotated($account->id(), ['token' => 'tok-1', 'reason' => 'rotation']);
 
-        expect((new AuditSerializer)->payload($event, $account))->toBe(['token' => '[redacted]', 'reason' => 'rotation']);
+        expect((new AuditSerializer)->payload($event, $account::class))->toBe(['token' => '[redacted]', 'reason' => 'rotation']);
     });
 });

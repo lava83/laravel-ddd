@@ -17,7 +17,7 @@ use Ramsey\Uuid\Uuid;
 use ReflectionException;
 
 /**
- * Opens the change sets of audited repositories.
+ * Opens the change sets of audited repositories and of the recorder.
  *
  * @internal
  */
@@ -55,13 +55,36 @@ final readonly class AuditLog
 
         $serializedChanges();
 
+        return $this->open($aggregate::class, $aggregateType, $connection, $serializedChanges);
+    }
+
+    /**
+     * For events that belong to an aggregate but are no write of it: without an
+     * instance, and so without a state change.
+     *
+     * @param  class-string<Aggregate<*, *>>  $aggregateClass
+     *
+     * @throws AggregateTypeNotMapped
+     */
+    public function changeSetForRecording(string $aggregateClass, ConnectionInterface $connection): AuditChangeSet
+    {
+        return $this->open($aggregateClass, AggregateTypeMap::aliasFor($aggregateClass), $connection, fn (): null => null);
+    }
+
+    /**
+     * @param  class-string<Aggregate<*, *>>  $aggregateClass
+     * @param  Closure(): (array<string, array{old: mixed, new: mixed}>|null)  $changes
+     */
+    private function open(string $aggregateClass, string $aggregateType, ConnectionInterface $connection, Closure $changes): AuditChangeSet
+    {
         return new AuditChangeSet(
             connection: $connection,
             table: $this->table(),
             serializer: $this->serializer,
             id: Uuid::uuid7()->toString(),
+            aggregateClass: $aggregateClass,
             aggregateType: $aggregateType,
-            changes: $serializedChanges,
+            changes: $changes,
             actor: $this->context->actor(),
             context: $this->context->context(),
             openedAt: CarbonImmutable::now(),

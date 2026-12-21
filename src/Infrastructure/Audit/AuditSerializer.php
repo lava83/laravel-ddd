@@ -102,17 +102,17 @@ final class AuditSerializer
      * puts into the payload of the event it builds.
      *
      * @param  DomainEvent<Id>  $event
-     * @param  Entity<*, *>  $aggregate  the aggregate that recorded the event
+     * @param  class-string<Entity<*, *>>  $aggregateClass  the class of the aggregate the event belongs to
      * @return array<string, mixed>
      *
      * @throws ReflectionException
      * @throws ValueNotAuditable
      */
-    public function payload(DomainEvent $event, Entity $aggregate): array
+    public function payload(DomainEvent $event, string $aggregateClass): array
     {
         $sensitiveKeys = $event instanceof HasSensitiveData ? $event->sensitiveKeys() : [];
 
-        foreach ($this->sensitiveProperties($aggregate) as $property) {
+        foreach ($this->sensitiveProperties($aggregateClass) as $property) {
             $sensitiveKeys[] = 'old_'.$property;
             $sensitiveKeys[] = 'new_'.$property;
         }
@@ -178,7 +178,7 @@ final class AuditSerializer
      */
     private function property(Entity $entity, string $property, mixed $value): mixed
     {
-        return in_array($property, $this->sensitiveProperties($entity), true)
+        return in_array($property, $this->sensitiveProperties($entity::class), true)
             ? self::REDACTED
             : $this->value($value);
     }
@@ -212,24 +212,24 @@ final class AuditSerializer
     }
 
     /**
-     * The properties marked #[Sensitive] on the entity's class and its parents.
+     * The properties marked #[Sensitive] on the entity class and its parents.
      *
-     * @param  Entity<*, *>  $entity
+     * @param  class-string<Entity<*, *>>  $entityClass
      * @return list<string>
      */
-    private function sensitiveProperties(Entity $entity): array
+    private function sensitiveProperties(string $entityClass): array
     {
-        return $this->sensitiveProperties[$entity::class] ??= $this->findSensitiveProperties($entity);
+        return $this->sensitiveProperties[$entityClass] ??= $this->findSensitiveProperties($entityClass);
     }
 
     /**
-     * @param  Entity<*, *>  $entity
+     * @param  class-string<Entity<*, *>>  $entityClass
      * @return list<string>
      */
-    private function findSensitiveProperties(Entity $entity): array
+    private function findSensitiveProperties(string $entityClass): array
     {
         $properties = [];
-        $class = new ReflectionClass($entity);
+        $class = new ReflectionClass($entityClass);
 
         do {
             foreach ($class->getProperties() as $property) {
