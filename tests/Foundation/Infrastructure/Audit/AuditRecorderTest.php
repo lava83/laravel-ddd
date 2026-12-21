@@ -164,8 +164,9 @@ describe('a call the recorder rejects', function (): void {
             ->and(AuditLogTable::rows())->toBe([]);
     });
 
-    it('writes nothing when only the last of several events has a value it cannot store', function (): void {
+    it('sends no insert when only the last of several events has a value it cannot store', function (): void {
         $id = EntityTestId::generate();
+        DB::enableQueryLog();
 
         expect(fn () => app(AuditRecorder::class)->record(
             AuditTestAccount::class,
@@ -173,6 +174,7 @@ describe('a call the recorder rejects', function (): void {
             new AuditTestAccountRenamed($id, ['handle' => new stdClass]),
         ))
             ->toThrow(ValueNotAuditable::class, '[stdClass]')
+            ->and(DB::getQueryLog())->toBe([])
             ->and(AuditLogTable::rows())->toBe([]);
     });
 });
@@ -200,6 +202,49 @@ describe('the transaction of a recorded event', function (): void {
         expect(DB::transactionLevel())->toBe(0)
             ->and(AuditLogTable::rows())->toHaveCount(1);
     });
+});
+
+describe('a failing query of the audit context', function (): void {
+    it('is rolled back to the savepoint of the recorder, so a caller with rescue() still commits its other writes', function (Closure $bind): void {
+        Exceptions::fake();
+        $rolledBack = [];
+        Event::listen(TransactionRolledBack::class, function (TransactionRolledBack $event) use (&$rolledBack): void {
+            $rolledBack[] = $event->connection->transactionLevel();
+        });
+        Schema::create('caller_rows', fn (Blueprint $table) => $table->string('name'));
+        $bind();
+
+        DB::transaction(function (): void {
+            DB::table('caller_rows')->insert(['name' => 'before']);
+
+            rescue(fn () => app(AuditRecorder::class)->record(AuditTestAccount::class, new AuditTestAccountClosed(EntityTestId::generate())));
+
+            DB::table('caller_rows')->insert(['name' => 'after']);
+        });
+
+        Exceptions::assertReported(fn (QueryException $exception): bool => str_contains($exception->getSql(), 'missing_users'));
+        expect($rolledBack)->toBe([1])
+            ->and(DB::table('caller_rows')->pluck('name')->all())->toBe(['before', 'after'])
+            ->and(AuditLogTable::rows())->toBe([]);
+    })->with([
+        'when it is asked for the actor' => [fn () => app()->instance(AuditContext::class, new class implements AuditContext
+        {
+            public function actor(): ?AuditActor
+            {
+                return new AuditActor('user', DB::table('missing_users')->count());
+            }
+
+            public function context(): array
+            {
+                return [];
+            }
+        })],
+        'when it is resolved' => [fn () => app()->bind(AuditContext::class, function (): AuditContext {
+            DB::table('missing_users')->count();
+
+            return new RecordingAuditContext;
+        })],
+    ]);
 });
 
 describe('AuditRecorder::onConnection()', function (): void {
