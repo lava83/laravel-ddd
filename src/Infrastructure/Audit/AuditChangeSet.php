@@ -20,12 +20,13 @@ use ReflectionException;
 use stdClass;
 
 /**
- * The audit rows of one save or delete. Everything that is the same on every
- * row of it (id, aggregate type, state change, actor, context) is fixed when
- * the change set is opened, before the aggregate is written: the state change
- * is gone once the write has hydrated the aggregate. The state change is held
- * as raw values and serialized only when the rows are built, so a child entity
- * that got its key during the write is stored with that key.
+ * The audit rows of one save, one delete or one call of the AuditRecorder.
+ * Everything that is the same on every row of it (id, aggregate type, state
+ * change, actor, context) is fixed when the change set is opened, before the
+ * aggregate is written: the state change is gone once the write has hydrated
+ * the aggregate. The state change is held as raw values and serialized only
+ * when the rows are built, so a child entity that got its key during the write
+ * is stored with that key.
  *
  * @internal
  */
@@ -36,6 +37,7 @@ final readonly class AuditChangeSet
     private const int JSON_FLAGS = JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION;
 
     /**
+     * @param  class-string<Aggregate<*, *>>  $aggregateClass
      * @param  Closure(): (array<string, array{old: mixed, new: mixed}>|null)  $changes  serializes the state change captured on opening
      * @param  array<string, mixed>  $context
      */
@@ -44,6 +46,7 @@ final readonly class AuditChangeSet
         private string $table,
         private AuditSerializer $serializer,
         private string $id,
+        private string $aggregateClass,
         private string $aggregateType,
         private Closure $changes,
         private ?AuditActor $actor,
@@ -75,15 +78,34 @@ final readonly class AuditChangeSet
         if ($events->count() > 0) {
             return $events
                 ->values()
-                ->map(fn (DomainEvent $event): array => $this->row($aggregate, $operation, $version, $changes, $event))
+                ->map(fn (DomainEvent $event): array => $this->row($aggregate->id(), $operation, $version, $changes, $event))
                 ->all();
         }
 
         if (in_array($operation, [AuditOperation::Created, AuditOperation::Deleted], true) || ($changes ?? []) !== []) {
-            return [$this->row($aggregate, $operation, $version, $changes, null)];
+            return [$this->row($aggregate->id(), $operation, $version, $changes, null)];
         }
 
         return [];
+    }
+
+    /**
+     * One row per event that belongs to the aggregate but is no write of it. The
+     * event names the aggregate; its version is not known.
+     *
+     * @param  Collection<array-key, DomainEvent<Id>>  $events
+     * @return list<array<string, mixed>>
+     *
+     * @throws JsonException
+     * @throws ReflectionException
+     * @throws ValueNotAuditable
+     */
+    public function recordedRows(Collection $events): array
+    {
+        return $events
+            ->values()
+            ->map(fn (DomainEvent $event): array => $this->row($event->aggregateId(), AuditOperation::Recorded, null, null, $event))
+            ->all();
     }
 
     /**
@@ -134,7 +156,6 @@ final readonly class AuditChangeSet
     }
 
     /**
-     * @param  Aggregate<*, *>  $aggregate
      * @param  array<string, array{old: mixed, new: mixed}>|null  $changes
      * @param  DomainEvent<Id>|null  $event
      * @return array<string, mixed>
@@ -143,18 +164,18 @@ final readonly class AuditChangeSet
      * @throws ReflectionException
      * @throws ValueNotAuditable
      */
-    private function row(Aggregate $aggregate, AuditOperation $operation, ?int $version, ?array $changes, ?DomainEvent $event): array
+    private function row(Id $aggregateId, AuditOperation $operation, ?int $version, ?array $changes, ?DomainEvent $event): array
     {
         return [
             'id' => Uuid::uuid7()->toString(),
             'change_set_id' => $this->id,
             'aggregate_type' => $this->aggregateType,
-            'aggregate_id' => $this->identity($aggregate->id()),
+            'aggregate_id' => $this->identity($aggregateId),
             'aggregate_version' => $version,
             'operation' => $operation->value,
             'event_name' => $event?->eventName(),
             'event_version' => $event?->eventVersion(),
-            'payload' => $event instanceof DomainEvent ? $this->json($this->serializer->payload($event, $aggregate)) : null,
+            'payload' => $event instanceof DomainEvent ? $this->json($this->serializer->payload($event, $this->aggregateClass)) : null,
             'changes' => $changes === null ? null : $this->json($changes),
             'actor_type' => $this->actor?->type(),
             'actor_id' => $this->actor instanceof AuditActor ? (string) $this->actor->id() : null,

@@ -9,7 +9,8 @@ use Lava83\LaravelDdd\Infrastructure\Audit\AuditActor;
 /**
  * Supplies what the Domain does not know: who made a change and in which
  * context. Bound by the consumer; the package binds a context that returns
- * nothing. Called once per change set, i.e. once per audited save or delete.
+ * nothing. Called once per change set, i.e. once per audited save or delete and
+ * once per call of the AuditRecorder.
  */
 interface AuditContext
 {
