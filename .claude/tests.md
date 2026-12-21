@@ -60,6 +60,7 @@ describe('Uuid', function (): void {
 - **Aggregate** — an event is recorded on state change, `uncommittedEvents()` returns clones, `markEventsAsCommitted()` empties the buffer, clone/serialise drops it, `idFromPersistence()` rebinds buffered events recorded against the previous id
 - **Mapper** — round trip entity → model → entity preserves identity, version and timestamps
 - **Repository** — DB-backed; build the schema per test (see below). Cover insert/update/version bump, the persist gate skipping a clean aggregate, optimistic-locking rejection, the `syncDependencies()` hook running before dispatch, and after-commit event dispatch
+- **Audited repository** — build the audit table with `Tests\Fixtures\Infrastructure\Audit\AuditLogTable::create($connection)` (it runs the package's migration stub) and read rows with `AuditLogTable::rows()` (JSON decoded). A second connection is a second in-memory SQLite connection, not an attached database: see `.claude/infrastructure.md`, "Audit log". A test that pins "nothing written" needs a counter-check that writes outside the transaction (e.g. a `commit()` before the insert), or it passes for any code
 
 ## Running
 
