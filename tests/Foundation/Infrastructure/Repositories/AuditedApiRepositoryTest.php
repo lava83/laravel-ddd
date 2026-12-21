@@ -52,6 +52,36 @@ function auditedApiSubjects(): AuditedApiTestRepository
     return new AuditedApiTestRepository(auditedApiClient());
 }
 
+/**
+ * Saves an aggregate with two events inside a caller's transaction on the
+ * default connection. The first command succeeds, the second one fails, and the
+ * exception rolls the caller back. Returns the audit rows on $connection as
+ * they were when the second command was sent.
+ *
+ * @return list<array<string, mixed>>
+ */
+function rowsBeforeTheCallerRollsBack(?string $connection = null): array
+{
+    $subject = AggregateTestSubject::create('Alpha');
+    $id = $subject->id()->value();
+    $subject->rename('Beta');
+    $calls = 0;
+    $rows = [];
+    Http::fake(function () use (&$calls, &$rows, $id, $connection) {
+        if (++$calls === 1) {
+            return Http::response(['data' => ['id' => $id, 'name' => 'Alpha', 'version' => 1]]);
+        }
+
+        $rows = AuditLogTable::rows($connection);
+
+        return Http::response(['message' => 'down'], 503);
+    });
+
+    expect(fn () => DB::transaction(fn () => auditedApiSubjects()->save($subject)))->toThrow(Unavailable::class);
+
+    return $rows;
+}
+
 describe('an audited API save', function (): void {
     it('writes one row per successful command and sets the version of the last response on each', function (): void {
         app()->instance(AuditContext::class, new RecordingAuditContext(new AuditActor('admin', 'a-7'), ['source' => 'http']));
@@ -185,6 +215,24 @@ describe('an audited API save', function (): void {
 
         expect(AuditLogTable::rows('audit_local'))->toHaveCount(1)
             ->and(AuditLogTable::rows())->toBe([]);
+    });
+
+    it('loses the rows of the commands that happened when the caller rolls back on the audit connection', function (): void {
+        $rows = rowsBeforeTheCallerRollsBack();
+
+        expect(array_column($rows, 'event_name'))->toBe(['test.aggregate.created'])
+            ->and(AuditLogTable::rows())->toBe([]);
+    });
+
+    it('keeps the rows of the commands that happened through a rollback of the caller on an audit connection of its own', function (): void {
+        config()->set('database.connections.audit_local', ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => '']);
+        config()->set('laravel-ddd.audit.api_connection', 'audit_local');
+        AuditLogTable::create('audit_local');
+
+        $rows = rowsBeforeTheCallerRollsBack('audit_local');
+
+        expect(array_column($rows, 'event_name'))->toBe(['test.aggregate.created'])
+            ->and(AuditLogTable::rows('audit_local'))->toBe($rows);
     });
 
     it('throws for an aggregate without an alias before any command is sent', function (): void {

@@ -30,6 +30,7 @@ use Lava83\LaravelDdd\Tests\Fixtures\Domain\Entities\CounterTestSubject;
 use Lava83\LaravelDdd\Tests\Fixtures\Domain\Entities\EntityTestId;
 use Lava83\LaravelDdd\Tests\Fixtures\Domain\Events\AggregateTestRenamed;
 use Lava83\LaravelDdd\Tests\Fixtures\Domain\Events\AuditTestAccountRenamed;
+use Lava83\LaravelDdd\Tests\Fixtures\Domain\Events\AuditTestBranchOpened;
 use Lava83\LaravelDdd\Tests\Fixtures\Domain\Events\AuditTestSecretRotated;
 use Lava83\LaravelDdd\Tests\Fixtures\Infrastructure\Audit\AuditLogTable;
 use Lava83\LaravelDdd\Tests\Fixtures\Infrastructure\Audit\RecordingAuditContext;
@@ -523,7 +524,7 @@ describe('an audited delete of a related row that is not there', function (): vo
 });
 
 describe('connections', function (): void {
-    it('writes the audit rows of each model on its own connection', function (): void {
+    beforeEach(function (): void {
         config()->set('database.connections.audit_branches', ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => '']);
         Schema::connection('audit_branches')->create('audit_test_branches', function (Blueprint $table): void {
             $table->uuid('id')->primary();
@@ -534,13 +535,39 @@ describe('connections', function (): void {
         AuditLogTable::create('audit_branches');
         entity_mapper_resolver()->registerMapper(AuditTestBranch::class, new AuditTestBranchMapper);
         AggregateTypeMap::map(['branch' => AuditTestBranch::class]);
+    });
 
+    it('writes the audit rows of each model on its own connection', function (): void {
         auditedAccounts()->save(AuditTestAccount::open('Alpha', 's3cret'));
         (new AuditTestBranchRepository)->save(AuditTestBranch::open('North'));
 
         expect(array_column(AuditLogTable::rows(), 'aggregate_type'))->toBe(['account'])
             ->and(array_column(AuditLogTable::rows('audit_branches'), 'aggregate_type'))->toBe(['branch'])
             ->and(AuditTestBranchModel::query()->count())->toBe(1);
+    });
+
+    it('commits and dispatches on its own when the caller has a transaction on another connection open', function (): void {
+        $order = [];
+        Event::listen(AuditTestBranchOpened::class, function () use (&$order): void {
+            $order[] = 'event';
+        });
+
+        try {
+            DB::transaction(function () use (&$order): void {
+                auditedAccounts()->save(AuditTestAccount::open('Alpha', 's3cret'));
+                (new AuditTestBranchRepository)->save(AuditTestBranch::open('North'));
+                $order[] = 'caller goes on';
+
+                throw new RuntimeException('The caller fails.');
+            });
+        } catch (RuntimeException) {
+            $order[] = 'caller rolled back';
+        }
+
+        expect($order)->toBe(['event', 'caller goes on', 'caller rolled back'])
+            ->and(AuditLogTable::rows())->toBe([])
+            ->and(AuditTestBranchModel::query()->count())->toBe(1)
+            ->and(array_column(AuditLogTable::rows('audit_branches'), 'event_name'))->toBe(['test.audit.branch.opened']);
     });
 });
 
