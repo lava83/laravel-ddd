@@ -60,7 +60,6 @@ final readonly class AuditRecorder
     {
         // The class-string type is only a PHPDoc promise; a caller without static
         // analysis can pass any class, also one that is in the AggregateTypeMap.
-        // @phpstan-ignore function.alreadyNarrowedType
         if (! is_subclass_of($aggregateClass, Aggregate::class)) {
             throw NotAnAggregate::for($aggregateClass);
         }

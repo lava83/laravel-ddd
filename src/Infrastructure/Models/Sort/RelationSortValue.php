@@ -87,7 +87,7 @@ final class RelationSortValue
      * to one parent.
      *
      * @param  EloquentBuilder<*>  $list
-     * @return BelongsTo<*, *>|HasOne<*, *>
+     * @return BelongsTo<*, *, *>|HasOne<*, *, *>
      *
      * @throws RelationNotSortable the relation is unknown or not to-one
      */
