@@ -67,7 +67,7 @@ final readonly class RelationSortJoin
     private const string ID = 'laravel_ddd_sort_join_id';
 
     /**
-     * @param  BelongsTo<*, *>|HasOne<*, *>  $relation  without the constraint to one parent
+     * @param  BelongsTo<*, *, *>|HasOne<*, *, *>  $relation  without the constraint to one parent
      * @param  string  $column  the column of the related model
      * @param  string  $alias  the attribute the list selects the value as
      */
