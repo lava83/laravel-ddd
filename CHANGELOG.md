@@ -2,6 +2,21 @@
 
 All notable changes to `laravel-ddd` will be documented in this file.
 
+## v1.9.1 - 2026-12-30
+
+This release changes no behaviour. The static analysis of the package passes again with the current releases of Laravel and PHPStan.
+
+### Fixed
+
+- **PHPStan with laravel/framework 13.50 (#83).** `BelongsTo` and `HasOne` name their third template type `TResult` in the doc blocks of `RelationSortJoin` and `RelationSortValue`. PHPStan read the missing type as `mixed` and reported `generics.notSubtype`.
+- **PHPStan 2.4.1 (#83).** An inline ignore in `AuditRecorder` that no longer matches an error is removed.
+
+### Upgrade notes
+
+- No action required. Only doc blocks and a comment changed.
+
+**Full Changelog**: https://github.com/lava83/laravel-ddd/compare/v1.9.0...v1.9.1
+
 ## v1.9.0 - 2026-12-21
 
 This release adds an opt-in audit log: every domain event an aggregate raises is recorded together with the state change of the save that carries it, in the same transaction, and a recorder writes the same kind of row for a fact that is no save, such as a login. Repositories that do not opt in are unchanged.
@@ -9,21 +24,27 @@ This release adds an opt-in audit log: every domain event an aggregate raises is
 ### Added
 
 - **Audit log of domain events and state changes (#79).** A repository that implements the marker interface `Infrastructure\Contracts\AuditedRepository` writes audit rows in the transaction of the aggregate. A row exists if and only if the change was committed.
+  
   - `saveEntity()`, `deleteEntity()` and `deleteRelatedEntity()` write one row per domain event, each with the state change of the whole save. Without an event they write one row if the save created the aggregate, changed its state or deleted it. All rows of one save share a `change_set_id`.
   - `Infrastructure\Audit\AggregateTypeMap::map()` gives each audited aggregate class a stable alias for `aggregate_type`, as `Relation::morphMap()` does. An aggregate without one throws `AggregateTypeNotMapped` before anything is written.
   - `Infrastructure\Contracts\AuditContext` supplies the actor (`AuditActor`) and the request context. The package binds a context that returns nothing.
   - The migration is publishable under the tag `ddd-migrations`. The table lives on the connection of the aggregate's model.
   
 - **Audit log for API-backed repositories (#79).** An `ApiRepository` that implements `AuditedRepository` writes the row of each event locally after its command returned, on the connection `laravel-ddd.audit.api_connection`. There is no transaction around a remote call: a failing audit write is reported and the save goes on.
+  
 - **Recording an event without a save (#81).** `Infrastructure\Audit\AuditRecorder::record($aggregateClass, $event, ...$further)` writes one row per event without loading or saving the aggregate. `onConnection($name)` returns a recorder for another connection.
+  
   - The rows have the operation `recorded`, and `aggregate_version` and `changes` are null. Alias, actor, context, serialization and redaction are those of a save.
   - The class must extend `Domain\Entities\Aggregate`; anything else throws `NotAnAggregate`.
   - It runs in a transaction of its own, a savepoint inside the caller's on that connection. A failing write throws; wrapped in `rescue()`, the caller's transaction goes on, on PostgreSQL too.
   - It dispatches nothing.
   
 - **Redaction (#79).** Values of a property marked `#[Sensitive]` are stored as `[redacted]`, in child entities too, and so are the payload keys an event names through `Domain\Contracts\HasSensitiveData::sensitiveKeys()`. The event the listeners receive keeps its full data.
+  
 - `Entity::auditState()` (new) returns the identity and the domain state of an entity, raw.
+  
 - The config keys `laravel-ddd.audit.table` (default `audit_log`) and `laravel-ddd.audit.api_connection` (default: the default connection).
+  
 
 ### Limits
 
